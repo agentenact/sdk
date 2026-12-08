@@ -44,6 +44,8 @@ interface FakeOpts {
   mintedId?: bigint;
   domain?: readonly [Hex, string, string, bigint, Hex, Hex, readonly bigint[]];
   agentWallet?: Hex;
+  fees?: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint };
+  gas?: bigint;
 }
 
 function fakeClient(o: FakeOpts = {}) {
@@ -64,8 +66,8 @@ function fakeClient(o: FakeOpts = {}) {
       if (o.simulateRevert) throw new Error('The contract function "register" reverted with the following reason:\nERC721InvalidReceiver');
       return { result: a.functionName === 'register' ? 11157n : undefined }; // stale on purpose: the id comes from the receipt
     },
-    async estimateGas() { return 134_924n; },
-    async estimateFeesPerGas() { return { maxFeePerGas: 7_000_000n, maxPriorityFeePerGas: 1_000_000n }; },
+    async estimateGas() { return o.gas ?? 134_924n; },
+    async estimateFeesPerGas() { return o.fees ?? { maxFeePerGas: 7_000_000n, maxPriorityFeePerGas: 1_000_000n }; },
     async getBalance() { return o.balance ?? 10n ** 15n; },
     async getTransactionCount() { return 3; },
     async sendRawTransaction({ serializedTransaction }) {
@@ -110,7 +112,7 @@ describe('createEvmIdentity: register (model A, the agent key owns the identity)
     expect(f.sent).toHaveLength(1);
     expect(out.agentId).toBe('11158'); // the log, never the simulation (11157)
     expect(out.txHash).toBe(keccak256(f.sent[0]!));
-    expect(out.owner).toBe(owner.address.toLowerCase());
+    expect(out.owner).toBe(owner.address.toLowerCase() as Hex);
     const tx = parseTransaction(f.sent[0]!);
     expect(tx).toMatchObject({ type: 'eip1559', chainId: 84532, to: REGISTRY.toLowerCase(), nonce: 3, maxFeePerGas: 7_000_000n });
     expect(tx.value ?? 0n).toBe(0n);
@@ -212,7 +214,7 @@ describe('vault flow: prepareRegister → checkRegisterTransaction → sign else
     expect(await recoverTransactionAddress({ serializedTransaction: signed as `0x02${string}` })).toBe(owner.address);
 
     const out = await id.submitRegister(signed);
-    expect(out).toEqual({ agentId: '11158', txHash: keccak256(signed), owner: owner.address.toLowerCase() });
+    expect(out).toEqual({ agentId: '11158', txHash: keccak256(signed), owner: owner.address.toLowerCase() as Hex });
     expect(f.sent).toEqual([signed]);
   });
 
@@ -359,8 +361,30 @@ describe('agent wallet (model B): EIP-712 AgentWalletSet', () => {
     expect(f.sent).toHaveLength(1);
     expect(out.txHash).toBe(keccak256(f.sent[0]!));
     const tx = parseTransaction(f.sent[0]!);
-    expect(tx.to).toBe(REGISTRY.toLowerCase());
+    expect(tx.to).toBe(REGISTRY.toLowerCase() as Hex);
     expect(decodeFunctionData({ abi: ABI, data: tx.data! })).toEqual({ functionName: 'setAgentWallet', args: [11158n, wallet.address, deadline, signature] });
+  });
+
+  it.each([
+    ['an inflated fee (gas x maxFeePerGas over 0.01 ETH)', { fees: { maxFeePerGas: 10n ** 12n, maxPriorityFeePerGas: 10n ** 9n } }, /fee/],
+    ['a priority fee above the max fee', { fees: { maxFeePerGas: 7_000_000n, maxPriorityFeePerGas: 8_000_000n } }, /fee/],
+    ['an absurd gas estimate', { gas: 5_000_000n }, /gas/],
+  ] as const)('setAgentWallet with %s is refused before signing, nothing sent', async (_n, over, why) => {
+    const f = fakeClient({ ...over, balance: 10n ** 20n });
+    let signed = 0;
+    const counting = { address: owner.address, signTransaction: async (tx: Parameters<typeof owner.signTransaction>[0]) => { signed++; return owner.signTransaction(tx); } } as typeof owner;
+    const deadline = BigInt(Math.floor(Date.now() / 1000) + 240);
+    await expect(createEvmIdentity({ network: NETWORK, client: f.client }).setAgentWallet({ account: counting, agentId: 11158n, newWallet: wallet.address, deadline, signature: `0x${'00'.repeat(65)}` })).rejects.toThrow(why);
+    expect(signed).toBe(0);
+    expect(f.sent).toHaveLength(0);
+  });
+
+  it('register with an inflated fee is refused before signing, and prepareRegister never returns an unbounded tx', async () => {
+    const f = fakeClient({ fees: { maxFeePerGas: 10n ** 12n, maxPriorityFeePerGas: 10n ** 9n }, balance: 10n ** 20n });
+    const id = createEvmIdentity({ network: NETWORK, client: f.client });
+    await expect(id.register({ account: owner, agentURI: URI })).rejects.toThrow(/fee/);
+    await expect(id.prepareRegister({ from: owner.address, agentURI: URI })).rejects.toThrow(/fee/);
+    expect(f.sent).toHaveLength(0);
   });
 
   it('setAgentWallet with a reverting simulation sends nothing', async () => {

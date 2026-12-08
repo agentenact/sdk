@@ -10,6 +10,8 @@
  *  - Model B helpers: `agentWalletTypedData` (EIP-712 `AgentWalletSet`, domain read live from the registry)
  *    for the new wallet to sign, and `setAgentWallet` for the owner to submit it.
  *
+ * Every tx built here is bounded before it is signed or handed out: gas ≤ a per-function cap,
+ * priority fee ≤ max fee, gas × maxFeePerGas ≤ 0.01 native token.
  * Mainnets are refused unless `allowMainnet` (fail closed: only the testnets below count as testnets).
  * Every failure after a broadcast carries `txHash`: `register` mints a new id per call, so never retry blindly.
  * Only this module (and the EVM adapter) loads viem, an optional peer.
@@ -86,6 +88,9 @@ const MAX_DEADLINE_DELAY = 300n;
 /** Bounds a signer accepts: register with an 8 KiB URI stays well under 10M gas; 0.01 ETH caps what one tx can burn. */
 const MAX_AGENT_URI_BYTES = 8192;
 const MAX_REGISTER_GAS = 10_000_000n;
+/** setAgentWallet: ownerOf, ECDSA or an ERC-1271 call, one storage write; ~100k in practice. */
+const MAX_SET_AGENT_WALLET_GAS = 1_000_000n;
+const GAS_CAP = { register: MAX_REGISTER_GAS, setAgentWallet: MAX_SET_AGENT_WALLET_GAS } as const;
 const MAX_FEE_WEI = 10n ** 16n;
 /** Fail closed: every eip155 chain not listed here is treated as a mainnet. */
 const TESTNET_CHAIN_IDS = new Set([84532, 421614, 43113, 80002, 5042002]);
@@ -220,7 +225,8 @@ export function createEvmIdentity(opts: CreateEvmIdentityOptions) {
     }
   }
 
-  async function buildTx(from: Hex, data: Hex): Promise<{ tx: TransactionSerializableEIP1559; fee: bigint; balance: bigint }> {
+  /** Every path (register, prepareRegister, setAgentWallet) signs or hands out only a tx inside these bounds. */
+  async function buildTx(fn: keyof typeof GAS_CAP, from: Hex, data: Hex): Promise<{ tx: TransactionSerializableEIP1559; fee: bigint; balance: bigint }> {
     const [nonce, estimate, fees, balance] = await Promise.all([
       c.getTransactionCount({ address: from, blockTag: 'pending' }),
       c.estimateGas({ account: from, to: registry!, data, value: 0n }),
@@ -228,6 +234,12 @@ export function createEvmIdentity(opts: CreateEvmIdentityOptions) {
       c.getBalance({ address: from }),
     ]);
     const gas = estimate + estimate / 5n; // 20% headroom over the estimate
+    const refuse = (why: string): never => {
+      throw new Error(`agentenact: refusing to sign ${fn}: ${why}`);
+    };
+    if (gas <= 0n || gas > GAS_CAP[fn]) refuse(`gas limit ${gas} exceeds ${GAS_CAP[fn]}`);
+    if (fees.maxPriorityFeePerGas > fees.maxFeePerGas) refuse('priority fee above the max fee');
+    if (gas * fees.maxFeePerGas > MAX_FEE_WEI) refuse(`fee ${gas * fees.maxFeePerGas} wei exceeds ${MAX_FEE_WEI}`);
     const tx: TransactionSerializableEIP1559 = {
       type: 'eip1559', chainId, nonce, to: registry!, value: 0n, data, gas,
       maxFeePerGas: fees.maxFeePerGas, maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
@@ -280,7 +292,7 @@ export function createEvmIdentity(opts: CreateEvmIdentityOptions) {
       await assertChain();
       const from = getAddress(p.account.address);
       await simulate('register', [uri], from);
-      const { tx, fee, balance } = await buildTx(from, encodeFunctionData({ abi: REGISTRY_ABI, functionName: 'register', args: [uri] }));
+      const { tx, fee, balance } = await buildTx('register', from, encodeFunctionData({ abi: REGISTRY_ABI, functionName: 'register', args: [uri] }));
       if (balance < fee) throw new Error(`agentenact: ${from} needs ${fee - balance} more wei of gas to register (fee ${fee}, balance ${balance})`);
       checkRegisterBody(parseTransaction(serializeTransaction(tx)), { chainId, registry: registry!, agentURI: uri }, (why) => {
         throw new Error(`agentenact: built a bad register transaction: ${why}`);
@@ -297,7 +309,7 @@ export function createEvmIdentity(opts: CreateEvmIdentityOptions) {
       await assertChain();
       const from = getAddress(p.from);
       await simulate('register', [uri], from);
-      const { tx, fee, balance } = await buildTx(from, encodeFunctionData({ abi: REGISTRY_ABI, functionName: 'register', args: [uri] }));
+      const { tx, fee, balance } = await buildTx('register', from, encodeFunctionData({ abi: REGISTRY_ABI, functionName: 'register', args: [uri] }));
       if (balance < fee) return { state: 'needs-gas', address: from, needWei: String(fee - balance), feeWei: String(fee), balanceWei: String(balance) };
       return { state: 'ready', unsigned: serializeTransaction(tx), feeWei: String(fee), balanceWei: String(balance) };
     },
@@ -362,7 +374,7 @@ export function createEvmIdentity(opts: CreateEvmIdentityOptions) {
       const from = getAddress(p.account.address);
       const args = [agentId, getAddress(p.newWallet), p.deadline, p.signature] as const;
       await simulate('setAgentWallet', args, from);
-      const { tx, fee, balance } = await buildTx(from, encodeFunctionData({ abi: REGISTRY_ABI, functionName: 'setAgentWallet', args }));
+      const { tx, fee, balance } = await buildTx('setAgentWallet', from, encodeFunctionData({ abi: REGISTRY_ABI, functionName: 'setAgentWallet', args }));
       if (balance < fee) throw new Error(`agentenact: ${from} needs ${fee - balance} more wei of gas (fee ${fee}, balance ${balance})`);
       const { hash } = await sendAndWait(await p.account.signTransaction(tx));
       return { txHash: hash };
