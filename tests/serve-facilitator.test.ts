@@ -42,7 +42,8 @@ beforeEach(() => {
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     if (url.origin !== FACILITATOR) throw new Error(`unexpected fetch to ${url.origin}`);
-    const headers = Object.fromEntries(new Headers(init?.headers).entries());
+    const headers: Record<string, string> = {};
+    new Headers(init?.headers).forEach((v, k) => { headers[k] = v; });
     seen.push({ path: url.pathname, method: init?.method ?? 'GET', headers });
     const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { 'content-type': 'application/json' } });
     if (url.pathname === '/supported') {
@@ -173,7 +174,7 @@ describe('serve facilitator auth', () => {
     expect(res.status).toBe(502);
     const text = await res.text();
     expect(text).not.toContain('secret-output');
-    expect(JSON.parse(text)).toEqual({ error: 'settlement_failed' });
+    expect(JSON.parse(text)).toEqual({ error: 'settlement_unconfirmed' });
     expect(res.headers.get(ENACTMENT_HEADER)).toBeNull();
     expect(res.headers.get('PAYMENT-RESPONSE')).toBeNull();
   });
@@ -215,5 +216,13 @@ describe('serve facilitator auth', () => {
     const r1 = await (await verifyThrows.handle)(new Request('https://agent.example/echo', { method: 'POST', body: 'hi', headers: { 'PAYMENT-SIGNATURE': 'x' } }));
     expect(r1.status).toBe(502);
     expect(verifyThrows.state.ran).toBe(0);
+
+    const okVerify = { ok: true as const, requirements: {} as never, payload: {} as never, payer: payer, asset: USDC.toLowerCase(), decimals: 6 };
+    const settleThrows = build({ url: FACILITATOR }, { x402: { ...base, async verify() { return okVerify; }, async settle() { throw new Error('timeout'); } } });
+    const r2 = await (await settleThrows.handle)(new Request('https://agent.example/echo', { method: 'POST', body: 'hi', headers: { 'PAYMENT-SIGNATURE': 'x' } }));
+    expect(r2.status).toBe(502);
+    expect(settleThrows.state.ran).toBe(1);
+    expect(await r2.json()).toEqual({ error: 'settlement_unconfirmed' });
+    expect(r2.headers.get(ENACTMENT_HEADER)).toBeNull();
   });
 });

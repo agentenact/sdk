@@ -275,7 +275,8 @@ export async function createEnactServer(opts: EnactServerOptions): Promise<(req:
     try {
       s = await x402.settle(v.payload, v.requirements);
     } catch {
-      return json(502, { error: 'settlement_failed' }); // no settlement confirmed: output discarded, no record
+      // A throw (timeout, unparsable answer) does not prove money stayed put: say "unconfirmed", never "failed".
+      return json(502, { error: 'settlement_unconfirmed' }); // output discarded, no record
     }
     if (!s.ok) return json(402, { error: s.reason }); // output discarded
 
