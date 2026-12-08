@@ -4,6 +4,7 @@
  * Order is the invariant:  verify → run handler in memory → settle → sign → send.
  *  - handler throws   → 500, NOT settled (payer keeps their money)
  *  - settle fails     → 402, output discarded (no free output)
+ *  - facilitator throws (verify or settle, auth function included) → 502, nothing settled, no output
  *  - success          → 200 + PAYMENT-RESPONSE + Enactment-Record bound to the real tx hash
  *
  * Built on @x402/core primitives, not @x402/express: the express middleware settles
@@ -63,6 +64,43 @@ export function pinRequirements(network: Caip2, list: PaymentRequirements[]): Ma
  */
 export type RecordSigner = (unsigned: UnsignedEnactmentRecord) => Promise<EnactmentRecord>;
 
+/** Per-path facilitator headers, the shape @x402/core's HTTPFacilitatorClient takes. */
+export interface FacilitatorAuthHeaders {
+  verify: Record<string, string>;
+  settle: Record<string, string>;
+  supported: Record<string, string>;
+}
+
+/**
+ * How serve talks to the x402 facilitator:
+ *  - `{ url, apiKey }`            → `Authorization: Bearer <apiKey>` on every call (OZ Channels).
+ *  - `{ url, createAuthHeaders }` → headers the caller builds per call (e.g. Coinbase CDP signed JWTs);
+ *                                    this package imports no facilitator vendor SDK.
+ *  - `{ url }`                    → no auth (public facilitators such as x402.org).
+ * Passing both `apiKey` and `createAuthHeaders` throws at construction.
+ */
+export type FacilitatorConfig =
+  | { url: string; apiKey: string }
+  | { url: string; createAuthHeaders: () => Promise<FacilitatorAuthHeaders> }
+  | { url: string };
+
+/** Resolve the facilitator auth into HTTPFacilitatorClient's `createAuthHeaders`, or undefined for none. Throws on an ambiguous config. */
+function facilitatorAuth(f: FacilitatorConfig): (() => Promise<FacilitatorAuthHeaders>) | undefined {
+  const hasKey = 'apiKey' in f && f.apiKey !== undefined;
+  const hasFn = 'createAuthHeaders' in f && f.createAuthHeaders !== undefined;
+  if (hasKey && hasFn) throw new Error('agentenact: facilitator takes apiKey or createAuthHeaders, not both');
+  if (hasFn) {
+    if (typeof f.createAuthHeaders !== 'function') throw new Error('agentenact: facilitator.createAuthHeaders must be a function');
+    return f.createAuthHeaders;
+  }
+  if (hasKey) {
+    if (typeof f.apiKey !== 'string') throw new Error('agentenact: facilitator.apiKey must be a string');
+    const auth = { Authorization: `Bearer ${f.apiKey}` };
+    return async () => ({ verify: auth, settle: auth, supported: auth });
+  }
+  return undefined;
+}
+
 export interface EnactServerOptions {
   network: Caip2;
   /** The agent's raw secret, or `signRecord` when the key lives outside this process. */
@@ -70,7 +108,7 @@ export interface EnactServerOptions {
   adapter: ChainAdapter;
   /** "$0.001" or "0.001" — USD, settled in the network's USDC. */
   price: string;
-  facilitator: { url: string; apiKey: string };
+  facilitator: FacilitatorConfig;
   /** Absolute URL of this endpoint, advertised in PAYMENT-REQUIRED. */
   resource: string;
   description?: string;
@@ -119,11 +157,8 @@ export async function createX402Server(
     import('@x402/core/http'),
   ]);
   const net = networkFor(opts.network);
-  const auth = { Authorization: `Bearer ${opts.facilitator.apiKey}` };
-  const facilitator = new HTTPFacilitatorClient({
-    url: opts.facilitator.url,
-    createAuthHeaders: async () => ({ verify: auth, settle: auth, supported: auth }),
-  });
+  const createAuthHeaders = facilitatorAuth(opts.facilitator);
+  const facilitator = new HTTPFacilitatorClient({ url: opts.facilitator.url, ...(createAuthHeaders ? { createAuthHeaders } : {}) });
   const rs = new x402ResourceServer(facilitator);
   if (net.chain === 'stellar') {
     const { ExactStellarScheme } = await import('@x402/stellar/exact/server');
@@ -186,6 +221,7 @@ export async function createEnactServer(opts: EnactServerOptions): Promise<(req:
   if (net.chain !== opts.adapter.chain) {
     throw new Error(`agentenact: adapter chain ${opts.adapter.chain} does not match network ${opts.network} (${net.chain})`);
   }
+  facilitatorAuth(opts.facilitator); // an ambiguous facilitator config fails here, seam or not
   const x402 = opts.x402 ?? (await createX402Server(opts));
   const now = opts.now ?? (() => new Date());
   const handlerTimeoutMs = opts.handlerTimeoutMs ?? DEFAULT_HANDLER_TIMEOUT_MS;
@@ -210,7 +246,14 @@ export async function createEnactServer(opts: EnactServerOptions): Promise<(req:
       const pr = await x402.paymentRequired();
       return new Response(pr.body, { status: pr.status, headers: { 'content-type': 'application/json', ...pr.headers } });
     }
-    const v = await x402.verify(sig);
+    // A facilitator (or its auth function) that throws is our failure, not the payer's: 502, nothing ran, nothing
+    // settled. The error itself is never echoed (an auth function's message can carry key material).
+    let v: Awaited<ReturnType<X402Server['verify']>>;
+    try {
+      v = await x402.verify(sig);
+    } catch {
+      return json(502, { error: 'facilitator_unavailable' });
+    }
     if (!v.ok) return json(402, { error: v.reason });
 
     const input = new Uint8Array(await req.arrayBuffer());
@@ -228,7 +271,12 @@ export async function createEnactServer(opts: EnactServerOptions): Promise<(req:
     }
     const outputHash = await sha256Hex(out.body);
 
-    const s = await x402.settle(v.payload, v.requirements);
+    let s: Awaited<ReturnType<X402Server['settle']>>;
+    try {
+      s = await x402.settle(v.payload, v.requirements);
+    } catch {
+      return json(502, { error: 'settlement_failed' }); // no settlement confirmed: output discarded, no record
+    }
     if (!s.ok) return json(402, { error: s.reason }); // output discarded
 
     // Money has moved. From here on, every response carries PAYMENT-RESPONSE.
