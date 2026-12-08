@@ -39,6 +39,11 @@
       "import": "./dist/create.js",
       "default": "./dist/create.js"
     },
+    "./create-evm": {
+      "types": "./dist/create-evm.d.ts",
+      "import": "./dist/create-evm.js",
+      "default": "./dist/create-evm.js"
+    },
     "./adapters/evm": {
       "types": "./dist/adapters/evm.d.ts",
       "import": "./dist/adapters/evm.js",
