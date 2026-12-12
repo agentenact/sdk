@@ -1,5 +1,5 @@
 /**
- * Enactment Record — the chain-agnostic core. v0.1, and v0.2 = v0.1 + `skills`.
+ * Enactment Record — the chain-agnostic core. v0.1, v0.2 = v0.1 + `skills`, v0.3 = v0.2 + `mandate`.
  *
  * A record binds an agent identity to sha256(input), sha256(output) and the
  * settlement that paid for the work. Chains are FIELDS; signing is delegated
@@ -14,11 +14,17 @@
  * agent says it used for this output, sorted by id. It is the agent's signed
  * statement, so it gives non-repudiation, not proof the skills ran. v0.2 always
  * carries the field (an empty list means "none used"); v0.1 bytes are unchanged.
+ *
+ * v0.3 adds `mandate: { sha256 }`, right after `skills`: the id (sha256 of the canonical bytes, see mandate.ts) of
+ * the buyer's mandate the buyer named with `AgentEnact-Mandate` on the paid request. The seller copies it; it cannot
+ * forge one, because the mandate is signed by the buyer's owner and names the payer. Only the hash travels: the
+ * mandate itself (the buyer's caps) stays private until the buyer hands it to a verifier. v0.1 and v0.2 bytes are
+ * unchanged.
  */
 
 /** The version issued when a record carries no skills. */
 export const RECORD_VERSION = '0.1' as const;
-export const RECORD_VERSIONS = ['0.1', '0.2'] as const;
+export const RECORD_VERSIONS = ['0.1', '0.2', '0.3'] as const;
 export type RecordVersion = (typeof RECORD_VERSIONS)[number];
 
 /** At most this many skills per record, so the header stays well under common 8 KB limits. */
@@ -42,8 +48,10 @@ export interface UnsignedEnactmentRecord {
   agent: { chain: Chain; address: string; agentId?: string };
   input: { sha256: string; mediaType?: string };
   output: { sha256: string; mediaType?: string; bytes?: number };
-  /** v0.2 only, and required there. */
+  /** v0.2 and v0.3, and required there. */
   skills?: RecordSkill[];
+  /** v0.3 only, and required there: the id of the buyer's mandate (64 lowercase hex). */
+  mandate?: { sha256: string };
   settlement: { chain: Chain; ref: string; payer: string; amount: string; asset: string };
   /** RFC 3339 UTC, `Z` suffix. */
   issuedAt: string;
@@ -63,7 +71,8 @@ export type EnactmentErrorCode =
   | 'bad_timestamp'
   | 'bad_chain'
   | 'bad_sig_alg'
-  | 'bad_skills';
+  | 'bad_skills'
+  | 'bad_mandate';
 
 export type EnactmentError = Error & { code: EnactmentErrorCode };
 
@@ -226,10 +235,16 @@ export function parseUnsignedRecord(input: unknown): UnsignedEnactmentRecord {
     throw createEnactmentError('bad_nonce', 'nonce must be 32 lowercase hex chars');
   }
 
-  // v0.1 ignores a `skills` key like any other unknown key: it is not signed there.
-  if (v === '0.2') {
-    if (input.skills === undefined) throw createEnactmentError('bad_skills', 'a v0.2 record must carry skills');
-    return { v, agent, input: inp, output: out, skills: parseRecordSkills(input.skills), settlement, issuedAt, nonce };
+  // v0.1 ignores a `skills` key, and v0.1/v0.2 a `mandate` key, like any other unknown key: they are not signed there.
+  if (v === '0.2' || v === '0.3') {
+    if (input.skills === undefined) throw createEnactmentError('bad_skills', `a v${v} record must carry skills`);
+    const skills = parseRecordSkills(input.skills);
+    if (v === '0.2') return { v, agent, input: inp, output: out, skills, settlement, issuedAt, nonce };
+    const m = input.mandate;
+    if (!isRecord(m) || Object.keys(m).length !== 1 || typeof m.sha256 !== 'string' || !HASH_RE.test(m.sha256)) {
+      throw createEnactmentError('bad_mandate', 'a v0.3 record must carry mandate: { sha256: 64 lowercase hex }');
+    }
+    return { v, agent, input: inp, output: out, skills, mandate: { sha256: m.sha256 }, settlement, issuedAt, nonce };
   }
   return { v, agent, input: inp, output: out, settlement, issuedAt, nonce };
 }
@@ -261,6 +276,7 @@ export function canonicalBytes(record: UnsignedEnactmentRecord | EnactmentRecord
     input: { sha256: r.input.sha256, mediaType: r.input.mediaType },
     output: { sha256: r.output.sha256, mediaType: r.output.mediaType, bytes: r.output.bytes },
     skills: r.skills?.map((x) => ({ id: x.id, sha256: x.sha256 })),
+    mandate: r.mandate ? { sha256: r.mandate.sha256 } : undefined,
     settlement: {
       chain: r.settlement.chain,
       ref: r.settlement.ref,

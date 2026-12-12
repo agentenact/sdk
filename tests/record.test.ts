@@ -88,7 +88,7 @@ describe('parseUnsignedRecord', () => {
   });
   const bad: Array<[string, unknown, string]> = [
     ['not an object', 'x', 'malformed'],
-    ['unknown version', { ...UNSIGNED, v: '0.3' }, 'unsupported_version'],
+    ['unknown version', { ...UNSIGNED, v: '0.4' }, 'unsupported_version'],
     ['uppercase hash', { ...UNSIGNED, input: { sha256: 'A'.repeat(64) } }, 'bad_hash'],
     ['short hash', { ...UNSIGNED, output: { sha256: 'ab' } }, 'bad_hash'],
     ['short nonce', { ...UNSIGNED, nonce: 'abcd' }, 'bad_nonce'],
@@ -191,5 +191,54 @@ describe('v0.2 skills', () => {
     expect(decodeRecordHeader(encodeRecordHeader(signed))).toEqual(signed);
     const max = Array.from({ length: MAX_RECORD_SKILLS }, (_, i) => ({ id: `some-owner/some-skills-repo/skill-name-${String(i).padStart(2, '0')}`, sha256: 'd'.repeat(64) }));
     expect(encodeRecordHeader({ ...signed, skills: max }).length).toBeLessThan(8000);
+  });
+});
+
+describe('v0.3 mandate', () => {
+  const S1 = { id: 'acme/skills/stellar-payments', sha256: 'd'.repeat(64) };
+  const S2 = { id: 'aaa/skills/horizon-reads', sha256: 'e'.repeat(64) };
+  const MANDATE = '8d638c7d45c25d10622a3697820be0fda4aaee1601aa2f66b1511c381ad6c008';
+  const V02: UnsignedEnactmentRecord = { ...UNSIGNED, v: '0.2', skills: [S1, S2] };
+  const V03: UnsignedEnactmentRecord = { ...UNSIGNED, v: '0.3', skills: [S1, S2], mandate: { sha256: MANDATE } };
+  // Written by hand from the documented key order and hashed with `shasum -a 256`, never by canonicalBytes.
+  const V03_CANONICAL =
+    `{"v":"0.3","agent":{"chain":"stellar","address":"GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H","agentId":"66"},` +
+    `"input":{"sha256":"${'a'.repeat(64)}","mediaType":"text/plain"},"output":{"sha256":"${'b'.repeat(64)}","mediaType":"application/json","bytes":120},` +
+    `"skills":[{"id":"aaa/skills/horizon-reads","sha256":"${'e'.repeat(64)}"},{"id":"acme/skills/stellar-payments","sha256":"${'d'.repeat(64)}"}],` +
+    `"mandate":{"sha256":"${MANDATE}"},` +
+    `"settlement":{"chain":"stellar","ref":"${'c'.repeat(64)}","payer":"GBSAMPLEPAYERADDRESSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","amount":"0.0100000","asset":"USDC"},` +
+    `"issuedAt":"2026-09-02T10:00:00Z","nonce":"0123456789abcdef0123456789abcdef"}`;
+
+  it('golden: v0.3 bytes and digest, mandate after skills and before settlement', async () => {
+    expect(new TextDecoder().decode(canonicalBytes(V03))).toBe(V03_CANONICAL);
+    expect(bytesToHex(await recordDigest(V03))).toBe('52a3fca378d809b371aac35a4a6b1e23fa68dc6618921660e376314953740b1f');
+  });
+  it('v0.1 and v0.2 bytes do not change, and they ignore a mandate key: neither parsed nor signed', async () => {
+    expect(bytesToHex(await recordDigest(UNSIGNED))).toBe('c6bd29cdbced385d1fb0f729c7e56be15748d4f6b80c5cc731b488d7920e9b5c');
+    expect(bytesToHex(await recordDigest({ ...UNSIGNED, mandate: { sha256: MANDATE } }))).toBe(bytesToHex(await recordDigest(UNSIGNED)));
+    expect(bytesToHex(await recordDigest({ ...V02, mandate: { sha256: MANDATE } }))).toBe(bytesToHex(await recordDigest(V02)));
+    expect(parseUnsignedRecord({ ...V02, mandate: { sha256: MANDATE } })).not.toHaveProperty('mandate');
+  });
+  it('the signature binds the mandate id', async () => {
+    const d = bytesToHex(await recordDigest(V03));
+    expect(bytesToHex(await recordDigest({ ...V03, mandate: { sha256: 'f'.repeat(64) } }))).not.toBe(d);
+  });
+  it.each([
+    ['missing', undefined],
+    ['uppercase', { sha256: MANDATE.toUpperCase() }],
+    ['short', { sha256: MANDATE.slice(2) }],
+    ['an extra key', { sha256: MANDATE, network: 'eip155:8453' }],
+    ['a bare string', MANDATE],
+  ])('rejects a v0.3 mandate that is %s', (_n, mandate) => {
+    expect(() => parseUnsignedRecord({ ...V03, mandate })).toThrow(expect.objectContaining({ code: 'bad_mandate' }));
+  });
+  it('v0.3 still requires skills (an empty list is fine)', () => {
+    const { skills: _s, ...noSkills } = V03;
+    expect(() => parseUnsignedRecord(noSkills)).toThrow(expect.objectContaining({ code: 'bad_skills' }));
+    expect(parseUnsignedRecord({ ...V03, skills: [] }).mandate).toEqual({ sha256: MANDATE });
+  });
+  it('header round-trips a signed v0.3 record', () => {
+    const signed = { ...V03, skills: [S2, S1], sig: { alg: 'ed25519' as const, value: 'ab'.repeat(64) } };
+    expect(decodeRecordHeader(encodeRecordHeader(signed))).toEqual(signed);
   });
 });
