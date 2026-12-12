@@ -173,6 +173,73 @@ describe('createEnactServer', () => {
   });
 });
 
+describe('createEnactServer: AgentEnact-Mandate', () => {
+  const MANDATE = '8d638c7d45c25d10622a3697820be0fda4aaee1601aa2f66b1511c381ad6c008';
+  const counting = () => {
+    const x = fakeX402();
+    let verified = 0;
+    const verify = x.verify.bind(x);
+    x.verify = async (h) => (verified++, verify(h));
+    return Object.assign(x, { verified: () => verified });
+  };
+
+  it('a valid mandate id makes the record v0.3 carrying it (skills default to none); it verifies', async () => {
+    const x = counting();
+    const res = await (await server(x))(post('hi', { 'PAYMENT-SIGNATURE': 'good', 'AgentEnact-Mandate': MANDATE }));
+    expect(res.status).toBe(200);
+    const record = decodeRecordHeader(res.headers.get(ENACTMENT_HEADER)!);
+    expect(record.v).toBe('0.3');
+    expect(record.mandate).toEqual({ sha256: MANDATE });
+    expect(record.skills).toEqual([]);
+    expect((await verifyRecord(record, fakeAdapter())).ok).toBe(true);
+  });
+  it('keeps the handler\'s skills next to the mandate', async () => {
+    const used = [{ id: 'acme/skills/stellar-payments', sha256: 'd'.repeat(64) }];
+    const res = await (await server(fakeX402(), async (i) => ({ ...(await echo(i)), skills: used })))(
+      post('hi', { 'PAYMENT-SIGNATURE': 'good', 'AgentEnact-Mandate': MANDATE }),
+    );
+    const record = decodeRecordHeader(res.headers.get(ENACTMENT_HEADER)!);
+    expect(record).toMatchObject({ v: '0.3', skills: used, mandate: { sha256: MANDATE } });
+  });
+  it.each([
+    ['uppercase', MANDATE.toUpperCase()],
+    ['short', MANDATE.slice(1)],
+    ['0x-prefixed', `0x${MANDATE}`],
+    ['empty', ''],
+  ])('a malformed mandate id (%s) gets 400 before verify, the handler or settlement: nothing paid', async (_n, value) => {
+    const x = counting();
+    let ran = 0;
+    const res = await (await server(x, async (i) => (ran++, echo(i))))(post('hi', { 'PAYMENT-SIGNATURE': 'good', 'AgentEnact-Mandate': value }));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'bad_mandate' });
+    expect([x.verified(), ran, x.settled]).toEqual([0, 0, 0]);
+  });
+  it('a malformed mandate id on the unpaid probe gets 400 too, not a 402 to pay', async () => {
+    const res = await (await server(fakeX402()))(post('hi', { 'AgentEnact-Mandate': 'nope' }));
+    expect(res.status).toBe(400);
+  });
+  it('with a mandate, a handler failure still settles nothing', async () => {
+    const x = fakeX402();
+    const res = await (await server(x, async () => { throw new Error('boom'); }))(post('hi', { 'PAYMENT-SIGNATURE': 'good', 'AgentEnact-Mandate': MANDATE }));
+    expect(res.status).toBe(500);
+    expect(x.settled).toBe(0);
+  });
+  it('with a mandate, a failure after settlement still returns PAYMENT-RESPONSE and the tx', async () => {
+    const x = fakeX402();
+    const res = await (await server(x, echo, { now: () => new Date('nope') }))(post('hi', { 'PAYMENT-SIGNATURE': 'good', 'AgentEnact-Mandate': MANDATE }));
+    expect(res.status).toBe(500);
+    expect(res.headers.get('PAYMENT-RESPONSE')).toBe('resp');
+    expect(await res.json()).toEqual({ error: 'record_failed', transaction: TX });
+    expect(x.settled).toBe(1);
+  });
+  it('without the header nothing changes: v0.1, no mandate field', async () => {
+    const res = await (await server(fakeX402()))(post('hi', { 'PAYMENT-SIGNATURE': 'good' }));
+    const record = decodeRecordHeader(res.headers.get(ENACTMENT_HEADER)!);
+    expect(record.v).toBe('0.1');
+    expect(record).not.toHaveProperty('mandate');
+  });
+});
+
 describe('createEnactServer with a remote record signer', () => {
   const adapter = fakeAdapter();
   const remote = (impl: RecordSigner) =>
