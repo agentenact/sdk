@@ -100,7 +100,7 @@ async function loadMandate(o: SignerMandateOptions, wallets: WalletInfo[], at: D
   const m = parseMandate(o.mandate);
   // A wallet is covered when the mandate lists it (chain and canonical address); the signer must hold at least one.
   const covers = (w: WalletInfo) => m.agents.some((a) => a.chain === networkFor(w.network).chain && a.address === w.address);
-  if (!wallets.some(covers)) return { ok: false, reason: 'bad_mandate', id: sig.mandateId };
+  if (!wallets.some(covers)) return { ok: false, reason: 'no_mandate', id: sig.mandateId };
   const notBefore = Date.parse(m.notBefore);
   const expiresAt = Date.parse(m.expiresAt);
   if (at.getTime() < notBefore || at.getTime() >= expiresAt) return { ok: false, reason: 'mandate_expired', id: sig.mandateId };

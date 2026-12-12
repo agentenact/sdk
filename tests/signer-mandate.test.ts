@@ -106,9 +106,9 @@ describe('enforce: the signer refuses to load without a valid, held, current man
     st.principal.address = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
     expect(await loadRefusal(build({ mandate: { mode: 'enforce', mandate: st } }))).toBe('bad_mandate');
   });
-  it('a mandate for a wallet the signer does not hold', async () => {
+  it('a mandate for no wallet the signer holds is no mandate', async () => {
     const m = await signMandate({ ...draft(), agents: [{ chain: 'base', address: '0x00000000000000000000000000000000000000dd' }], rules: [draft().rules[0]!] });
-    expect(await loadRefusal(build({ mandate: { mode: 'enforce', mandate: m } }))).toBe('bad_mandate');
+    expect(await loadRefusal(build({ mandate: { mode: 'enforce', mandate: m } }))).toBe('no_mandate');
   });
   it('before notBefore and at expiresAt', async () => {
     const m = await signMandate(draft());
