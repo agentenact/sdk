@@ -70,6 +70,16 @@ describe('mandate validation', () => {
   ])('rejects %s', (_n, set, expected) => {
     expect(code(() => parseUnsignedMandate(withPatch(unsigned(EVM), set)))).toBe(expected);
   });
+  it('agents: at most eight; normalizeMandate sorts them by chain, then address', () => {
+    const m = unsigned(EVM);
+    const base = (i: number) => ({ chain: 'base', address: `0x${i.toString(16).padStart(40, '0')}` });
+    const nine = [...Array.from({ length: 8 }, (_, i) => base(i + 1)), m.agents[1]!];
+    expect(code(() => parseUnsignedMandate({ ...m, agents: nine.slice(1) }))).toBe('accepted');
+    expect(code(() => parseUnsignedMandate({ ...m, agents: nine }))).toBe('malformed');
+    const reversed = { ...m, agents: [...m.agents].reverse() };
+    expect(code(() => parseUnsignedMandate(reversed))).toBe('malformed');
+    expect(normalizeMandate(reversed)).toEqual(m);
+  });
   it('a Stellar agent must be an account; a Stellar principal may be a contract (passkey wallet)', () => {
     const st = unsigned('stellar-testnet');
     const contract = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
@@ -160,6 +170,7 @@ describe('verifyMandateSignature', () => {
       { 'principal.address': '0x00000000000000000000000000000000000000cc' },
       { 'agents.0.address': '0x00000000000000000000000000000000000000dd' },
       { 'agents.0.agentId': '1235' },
+      { agents: [{ chain: 'base', address: '0x00000000000000000000000000000000000000dd' }, ...signed(EVM).agents] }, // an added wallet, still canonical
       { 'rules.0.perTx': '2' },
       { 'rules.0.windows.0.seconds': 86401 },
       { 'rules.0.windows.1.max': '51' },
