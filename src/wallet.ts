@@ -61,6 +61,7 @@ export type SignerTransport = (req: SignRequest) => Promise<SignResponse>;
 const REASONS = new Set<string>([
   'policy_expired', 'no_rule', 'pay_to_not_allowed', 'bad_amount', 'over_per_tx', 'over_window', 'unknown_wallet',
   'unknown_asset', 'wrong_network', 'unsupported_payload', 'bad_payload', 'bad_validity', 'bad_request', 'unauthorized',
+  'needs_approval', 'no_mandate', 'bad_mandate', 'mandate_expired',
 ]);
 
 function parseResponse(body: unknown): SignResponse {

@@ -12,6 +12,12 @@
  * Anything else is refused. Check → count → sign runs under one lock, so concurrent requests cannot both
  * slip under a cap.
  *
+ * Mandates (`mandate.mode`): `off` signs under `policy` alone, as before. `shadow` signs under `policy` and reports,
+ * through `onShadow`, what the owner's signed mandate would refuse. `enforce` fails closed: the signer refuses to load
+ * without a mandate whose owner signature verifies, whose `agent.address` is a wallet it holds, and that is inside
+ * notBefore/expiresAt; then every signature must fit BOTH the mandate and `policy` (the operator can only tighten),
+ * and its ledger entry carries the mandate id. Window counters belong to the wallet, so a new mandate never resets one.
+ *
  * Keys are the operator's (no custody): this module runs on the operator's infra, receives keys from
  * the operator, and never sends a secret anywhere. `createSignerHandler` exposes it to the sandbox as a
  * Web-standard (Request) => Response handler behind a bearer token; the agent reaches it through
@@ -21,11 +27,11 @@
  */
 import { networkFor, type Caip2 } from './networks.js';
 import {
-  checkSpend, compilePolicy, createMemoryLedger, isSpendRefusal, normalizeAddress, spendRefusal,
-  type SpendIntent, type SpendLedger, type SpendPolicy,
+  checkSpend, compilePolicy, createMemoryLedger, evaluateSpend, isSpendRefusal, normalizeAddress, spendRefusal,
+  type CompiledPolicy, type SpendIntent, type SpendLedger, type SpendPolicy, type SpendRefusalReason,
 } from './policy.js';
 import { sha256 } from './record.js';
-import type { MandateVerifiers } from './mandate.js';
+import { mandateToPolicy, parseMandate, verifyMandateSignature, type Mandate, type MandateVerifiers } from './mandate.js';
 import type { SignRequest, SignResponse, WalletInfo, WireTypedData } from './wallet.js';
 
 /**
@@ -56,6 +62,51 @@ export interface PolicySignerOptions {
   /** Longest EVM authorization window accepted. Default 300 s. */
   maxValiditySeconds?: number;
   now?: () => Date;
+  /** The owner's signed mandate and how it applies. Absent = `off`. */
+  mandate?: SignerMandateOptions;
+}
+
+export type MandateMode = 'off' | 'shadow' | 'enforce';
+
+/** What a mandate in `shadow` mode would have refused, for a signature that was made anyway. */
+export interface ShadowRefusal {
+  reason: SpendRefusalReason;
+  intent: SpendIntent;
+  /** The mandate's id, or null when there is none or it does not parse. */
+  mandateId: string | null;
+  at: Date;
+}
+
+export interface SignerMandateOptions {
+  mode: MandateMode;
+  mandate?: Mandate;
+  /** Chain code for the owner's signature. Default: `mandateVerifiers` (EVM and Stellar adapters, loaded lazily). */
+  verify?: MandateVerifiers;
+  /**
+   * `shadow` only: called before the signature with what the mandate would refuse. Its errors are swallowed and a
+   * returned promise is not awaited, so it can never stop or delay a signature.
+   */
+  onShadow?: (refusal: ShadowRefusal) => void | Promise<void>;
+}
+
+type LoadedMandate =
+  | { ok: true; id: string; chain: string; wallet: string; policy: CompiledPolicy; notBefore: number; expiresAt: number }
+  | { ok: false; reason: 'no_mandate' | 'bad_mandate' | 'mandate_expired'; id: string | null };
+
+async function loadMandate(o: SignerMandateOptions, wallets: WalletInfo[], at: Date): Promise<LoadedMandate> {
+  if (o.mandate === undefined) return { ok: false, reason: 'no_mandate', id: null };
+  const sig = await verifyMandateSignature(o.mandate, o.verify ?? mandateVerifiers);
+  if (!sig.ok) return { ok: false, reason: 'bad_mandate', id: sig.mandateId ?? null };
+  const m = parseMandate(o.mandate);
+  const held = wallets.some((w) => networkFor(w.network).chain === m.agent.chain && w.address === m.agent.address);
+  if (!held) return { ok: false, reason: 'bad_mandate', id: sig.mandateId };
+  const notBefore = Date.parse(m.notBefore);
+  const expiresAt = Date.parse(m.expiresAt);
+  if (at.getTime() < notBefore || at.getTime() >= expiresAt) return { ok: false, reason: 'mandate_expired', id: sig.mandateId };
+  return {
+    ok: true, id: sig.mandateId, chain: m.agent.chain, wallet: m.agent.address,
+    policy: compilePolicy(mandateToPolicy(m)), notBefore, expiresAt,
+  };
 }
 
 export interface PolicySigner {
@@ -267,6 +318,8 @@ export async function createPolicySigner(opts: PolicySignerOptions): Promise<Pol
   const ledger = opts.ledger ?? createMemoryLedger();
   const now = opts.now ?? (() => new Date());
   const maxValidity = opts.maxValiditySeconds ?? DEFAULT_MAX_VALIDITY_SECONDS;
+  const mode: MandateMode = opts.mandate?.mode ?? 'off';
+  if (mode !== 'off' && mode !== 'shadow' && mode !== 'enforce') throw new Error(`agentenact: unknown mandate mode ${String(mode)}`);
   const signings = new Map<string, Signing>();
   for (const k of opts.keys) {
     const chain = networkFor(k.network).chain;
@@ -275,6 +328,27 @@ export async function createPolicySigner(opts: PolicySignerOptions): Promise<Pol
     if (signings.has(id)) throw new Error(`agentenact: duplicate key for ${id}`);
     signings.set(id, s);
   }
+  const mandate: LoadedMandate | null =
+    mode === 'off' ? null : await loadMandate(opts.mandate!, [...signings.values()].map((s) => s.info), now());
+  // Enforce fails closed at load: no valid, held, current mandate → no signer.
+  if (mode === 'enforce' && mandate && !mandate.ok) throw spendRefusal(mandate.reason);
+
+  /** What the mandate refuses for this spend, or null. Counted per wallet, whatever mandate is loaded. */
+  const mandateRefusal = async (s: Signing, intent: SpendIntent, at: Date): Promise<SpendRefusalReason | null> => {
+    if (!mandate) return null;
+    if (!mandate.ok) return mandate.reason;
+    if (networkFor(s.info.network).chain !== mandate.chain || s.info.address !== mandate.wallet) return 'no_mandate';
+    if (at.getTime() < mandate.notBefore || at.getTime() >= mandate.expiresAt) return 'mandate_expired';
+    return evaluateSpend(mandate.policy, intent, (since) => ledger.total(intent.network, intent.asset, since, intent.from), at);
+  };
+  const shadow = (refusal: ShadowRefusal) => {
+    try {
+      const r = opts.mandate?.onShadow?.(refusal);
+      if (r && typeof (r as Promise<void>).then === 'function') (r as Promise<void>).catch(() => undefined);
+    } catch {
+      // A shadow report never stops a signature.
+    }
+  };
 
   // check → count → sign is one critical section: no await in it may interleave with another request.
   let lock: Promise<unknown> = Promise.resolve();
@@ -303,9 +377,12 @@ export async function createPolicySigner(opts: PolicySignerOptions): Promise<Pol
         return await serial(async () => {
           const at = now();
           const { intent, sign } = await s.prepare(req, at);
+          const refusedBy = await mandateRefusal(s, intent, at);
+          if (mode === 'enforce' && refusedBy) throw spendRefusal(refusedBy);
           await checkSpend(policy, intent, (since) => ledger.total(intent.network, intent.asset, since), at);
+          if (mode === 'shadow' && refusedBy) shadow({ reason: refusedBy, intent, mandateId: mandate?.id ?? null, at });
           const signature = await sign();
-          await ledger.add({ ...intent, at });
+          await ledger.add(mode === 'enforce' && mandate?.ok ? { ...intent, at, mandateId: mandate.id } : { ...intent, at });
           return { ok: true as const, signature };
         });
       } catch (e) {

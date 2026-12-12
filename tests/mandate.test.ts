@@ -1,33 +1,12 @@
 import { describe, expect, it } from 'bun:test';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import {
   MANDATE_EIP712_DOMAIN, MANDATE_EIP712_TYPES, isMandateError, mandateCanonicalBytes, mandateId, mandateToPolicy,
   mandateTypedData, normalizeMandate, parseMandate, parseUnsignedMandate, type UnsignedMandate,
 } from '../src/mandate.js';
 import { compilePolicy } from '../src/policy.js';
+import { VECTORS, vectorDraft, vectorMandate, withPatch } from './mandate-vectors.js';
 
-interface Vectors {
-  valid: { name: string; mandate: UnsignedMandate & { sig?: unknown }; canonical: string; id: string }[];
-  invalid: { name: string; base: string; set: Record<string, unknown>; code: string }[];
-}
-export const VECTORS = JSON.parse(readFileSync(join(import.meta.dir, 'vectors', 'mandate', 'vectors.json'), 'utf8')) as Vectors;
-
-const unsigned = (name: string): UnsignedMandate => {
-  const { sig: _sig, ...m } = structuredClone(VECTORS.valid.find((v) => v.name === name)!.mandate);
-  return m;
-};
-/** Set `a.b.0.c` on a deep copy. */
-export const withPatch = (base: object, set: Record<string, unknown>) => {
-  const out = structuredClone(base) as Record<string, unknown>;
-  for (const [path, value] of Object.entries(set)) {
-    const keys = path.split('.');
-    let o = out as Record<string, unknown>;
-    for (const k of keys.slice(0, -1)) o = o[k] as Record<string, unknown>;
-    o[keys.at(-1)!] = value;
-  }
-  return out;
-};
+const unsigned = vectorDraft;
 const code = (fn: () => unknown) => {
   try {
     fn();
@@ -166,7 +145,7 @@ describe('verifyMandateSignature', () => {
     ...(await import('../src/mandate.js')),
     verifiers: (await import('../src/signer.js')).mandateVerifiers,
   });
-  const signed = (name: string) => structuredClone(VECTORS.valid.find((v) => v.name === name)!.mandate);
+  const signed = vectorMandate;
 
   it('accepts both pinned vector signatures: EVM EIP-712 and Stellar ed25519 over the id', async () => {
     const { verifyMandateSignature, verifiers } = await load();
