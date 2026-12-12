@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'bun:test';
-import { checkSpend, compilePolicy, createMemoryLedger, isSpendRefusal, spendRefusal, type SpendIntent, type SpendPolicy } from '../src/policy.js';
+import {
+  checkSpend, compilePolicy, createMemoryLedger, evaluateSpend, isSpendRefusal, spendRefusal,
+  type SpendIntent, type SpendPolicy, type SpendRefusalReason,
+} from '../src/policy.js';
 
 const USDC_TESTNET = 'USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
 const CELO_USDC = '0xcebA9300f2b948710d2653dD7B07f33A8B32118C';
@@ -77,5 +80,81 @@ describe('createMemoryLedger', () => {
     await l.add({ ...intent({ amount: 100n, network: 'stellar:pubnet' }), at: now });
     expect(await l.total('stellar:testnet', USDC_TESTNET, new Date('2026-10-17T11:00:00Z'))).toBe(4n);
     expect(await l.total('stellar:testnet', USDC_TESTNET, new Date(0))).toBe(7n);
+  });
+});
+
+describe('several windows per rule', () => {
+  const DAY = 86_400;
+  const MONTH = 30 * DAY;
+  const rule = { network: 'stellar:testnet' as const, asset: USDC_TESTNET, perTx: '0.05' };
+  const multi = compilePolicy({ rules: [{ ...rule, windows: [{ seconds: MONTH, max: '0.5' }, { seconds: DAY, max: '0.1' }] }] });
+  /** A ledger answer per window start: what was spent since `since`. */
+  const spentBy = (day: bigint, month: bigint) => async (since: Date) =>
+    now.getTime() - since.getTime() <= DAY * 1000 ? day : month;
+
+  it('checks every window on its own, rolling', async () => {
+    expect(await evaluateSpend(multi, intent(), spentBy(0n, 0n), now)).toBeNull();
+    expect(await evaluateSpend(multi, intent(), spentBy(500_001n, 500_001n), now)).toBe('over_window'); // day full
+    expect(await evaluateSpend(multi, intent(), spentBy(0n, 4_500_001n), now)).toBe('over_window'); // month full, day empty
+    expect(await evaluateSpend(multi, intent(), spentBy(500_000n, 4_500_000n), now)).toBeNull(); // both exactly at the cap
+  });
+  it('asks the ledger once per window, for exactly that window', async () => {
+    const asked: string[] = [];
+    await evaluateSpend(multi, intent(), async (s) => (asked.push(s.toISOString()), 0n), now);
+    expect(asked).toEqual(['2026-10-16T12:00:00.000Z', '2026-09-17T12:00:00.000Z']);
+  });
+  it('perWindow and windows together: the legacy window is one more window', async () => {
+    const both = compilePolicy({ rules: [{ ...rule, perWindow: '0.1', windowSeconds: 3600, windows: [{ seconds: DAY, max: '0.2' }] }] });
+    expect(both.rules[0]!.windows.map((w) => [w.ms / 1000, w.max])).toEqual([[3600, 1_000_000n], [DAY, 2_000_000n]]);
+  });
+  it.each([
+    ['no window at all', { ...rule }],
+    ['a window below perTx', { ...rule, windows: [{ seconds: DAY, max: '0.01' }] }],
+    ['a zero-length window', { ...rule, windows: [{ seconds: 0, max: '1' }] }],
+    ['a fractional window', { ...rule, windows: [{ seconds: 1.5, max: '1' }] }],
+    ['two windows of the same length', { ...rule, windows: [{ seconds: DAY, max: '1' }, { seconds: DAY, max: '2' }] }],
+    ['windowSeconds without perWindow', { ...rule, windowSeconds: DAY, windows: [{ seconds: MONTH, max: '1' }] }],
+  ])('throws on %s', (_n, r) => {
+    expect(() => compilePolicy({ rules: [r as never] })).toThrow();
+  });
+  it('evaluateSpend reports without throwing; checkSpend throws the same reason', async () => {
+    const c = compilePolicy(policy);
+    const cases: [SpendIntent, SpendRefusalReason][] = [
+      [intent({ network: 'stellar:pubnet' }), 'no_rule'],
+      [intent({ amount: 500_001n }), 'over_per_tx'],
+      [intent({ amount: 0n }), 'bad_amount'],
+    ];
+    for (const [i, r] of cases) {
+      expect(await evaluateSpend(c, i, none, now)).toBe(r);
+      expect(await reason(checkSpend(c, i, none, now))).toBe(r);
+    }
+  });
+  it('needs_approval is a reserved refusal reason', () => {
+    expect(spendRefusal('needs_approval').reason).toBe('needs_approval');
+  });
+});
+
+describe('window counters belong to the wallet', () => {
+  const first = compilePolicy({ rules: [{ network: 'stellar:testnet', asset: USDC_TESTNET, perTx: '0.05', windows: [{ seconds: 86_400, max: '0.1' }] }] });
+  const replacement = compilePolicy({ rules: [{ network: 'stellar:testnet', asset: USDC_TESTNET, perTx: '0.05', windows: [{ seconds: 86_400, max: '0.1' }] }], expiresAt: '2027-01-01T00:00:00Z' });
+
+  it('a replaced policy sees what the old one counted: the window does not reset', async () => {
+    const l = createMemoryLedger();
+    const spent = (i: SpendIntent) => (since: Date) => l.total(i.network, i.asset, since, i.from);
+    for (let k = 0; k < 2; k++) {
+      const i = intent();
+      await checkSpend(first, i, spent(i), now);
+      await l.add({ ...i, at: now, mandateId: 'a'.repeat(64) });
+    }
+    expect(await evaluateSpend(replacement, intent(), spent(intent()), now)).toBe('over_window');
+  });
+  it('totals filter by wallet when asked, and sum every wallet otherwise', async () => {
+    const l = createMemoryLedger();
+    await l.add({ ...intent({ amount: 3n, from: 'GME' }), at: now });
+    await l.add({ ...intent({ amount: 4n, from: 'GOTHER' }), at: now });
+    await l.add({ ...intent({ network: 'eip155:42220', asset: CELO_USDC, amount: 5n, from: '0xAbC' }), at: now });
+    expect(await l.total('stellar:testnet', USDC_TESTNET, new Date(0), 'GME')).toBe(3n);
+    expect(await l.total('stellar:testnet', USDC_TESTNET, new Date(0))).toBe(7n);
+    expect(await l.total('eip155:42220', CELO_USDC, new Date(0), '0xabc')).toBe(5n);
   });
 });
