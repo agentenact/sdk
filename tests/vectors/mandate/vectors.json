@@ -1,0 +1,229 @@
+{
+  "valid": [
+    {
+      "name": "evm-base-sepolia",
+      "description": "EVM principal and agent on Base Sepolia, agentId, two windows (day, 30 days), two payees, 30-day life, owner and operator as revokers.",
+      "mandate": {
+        "v": "1",
+        "principal": {
+          "chain": "base",
+          "address": "0xa0bf3e62a8166d44c9ab79426e1ee8be24f6fac2"
+        },
+        "agent": {
+          "chain": "base",
+          "address": "0x293fc52947f7c30653c1da4fa79d2d368f75909c",
+          "agentId": "1234"
+        },
+        "rules": [
+          {
+            "network": "eip155:84532",
+            "asset": "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
+            "perTx": "1",
+            "windows": [
+              {
+                "seconds": 86400,
+                "max": "5"
+              },
+              {
+                "seconds": 2592000,
+                "max": "50"
+              }
+            ],
+            "payTo": [
+              "0x00000000000000000000000000000000000000aa",
+              "0x00000000000000000000000000000000000000bb"
+            ]
+          }
+        ],
+        "notBefore": "2026-12-15T00:00:00Z",
+        "expiresAt": "2027-01-14T00:00:00Z",
+        "nonce": "000102030405060708090a0b0c0d0e0f",
+        "revocation": {
+          "method": "eas-offchain",
+          "network": "eip155:84532",
+          "revokers": [
+            "0x00000000000000000000000000000000000000cc",
+            "0xa0bf3e62a8166d44c9ab79426e1ee8be24f6fac2"
+          ]
+        }
+      },
+      "canonical": "{\"v\":\"1\",\"principal\":{\"chain\":\"base\",\"address\":\"0xa0bf3e62a8166d44c9ab79426e1ee8be24f6fac2\"},\"agent\":{\"chain\":\"base\",\"address\":\"0x293fc52947f7c30653c1da4fa79d2d368f75909c\",\"agentId\":\"1234\"},\"rules\":[{\"network\":\"eip155:84532\",\"asset\":\"0x036cbd53842c5426634e7929541ec2318f3dcf7e\",\"perTx\":\"1\",\"windows\":[{\"seconds\":86400,\"max\":\"5\"},{\"seconds\":2592000,\"max\":\"50\"}],\"payTo\":[\"0x00000000000000000000000000000000000000aa\",\"0x00000000000000000000000000000000000000bb\"]}],\"notBefore\":\"2026-12-15T00:00:00Z\",\"expiresAt\":\"2027-01-14T00:00:00Z\",\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"revocation\":{\"method\":\"eas-offchain\",\"network\":\"eip155:84532\",\"revokers\":[\"0x00000000000000000000000000000000000000cc\",\"0xa0bf3e62a8166d44c9ab79426e1ee8be24f6fac2\"]}}",
+      "id": "8d638c7d45c25d10622a3697820be0fda4aaee1601aa2f66b1511c381ad6c008"
+    },
+    {
+      "name": "stellar-testnet",
+      "description": "Stellar G owner and agent, one window, no payee list, no agentId, exactly 90 days, operator as the only revoker.",
+      "mandate": {
+        "v": "1",
+        "principal": {
+          "chain": "stellar",
+          "address": "GCDYTYKXQMRHCRR3OLDSTD36VVPFZGHTDAJKP2PZKWXLPS7AYMQ6Q6YG"
+        },
+        "agent": {
+          "chain": "stellar",
+          "address": "GBKIQBRHZJSJEZEHDPOGIP26B7HIBPFEIF4OYYWOC4QUXNPO3DYNMT4M"
+        },
+        "rules": [
+          {
+            "network": "stellar:testnet",
+            "asset": "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+            "perTx": "0.05",
+            "windows": [
+              {
+                "seconds": 86400,
+                "max": "0.5"
+              }
+            ]
+          }
+        ],
+        "notBefore": "2026-12-15T00:00:00Z",
+        "expiresAt": "2027-03-15T00:00:00Z",
+        "nonce": "f0e0d0c0b0a090807060504030201000",
+        "revocation": {
+          "method": "eas-offchain",
+          "network": "eip155:84532",
+          "revokers": [
+            "0x00000000000000000000000000000000000000cc"
+          ]
+        }
+      },
+      "canonical": "{\"v\":\"1\",\"principal\":{\"chain\":\"stellar\",\"address\":\"GCDYTYKXQMRHCRR3OLDSTD36VVPFZGHTDAJKP2PZKWXLPS7AYMQ6Q6YG\"},\"agent\":{\"chain\":\"stellar\",\"address\":\"GBKIQBRHZJSJEZEHDPOGIP26B7HIBPFEIF4OYYWOC4QUXNPO3DYNMT4M\"},\"rules\":[{\"network\":\"stellar:testnet\",\"asset\":\"USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5\",\"perTx\":\"0.05\",\"windows\":[{\"seconds\":86400,\"max\":\"0.5\"}]}],\"notBefore\":\"2026-12-15T00:00:00Z\",\"expiresAt\":\"2027-03-15T00:00:00Z\",\"nonce\":\"f0e0d0c0b0a090807060504030201000\",\"revocation\":{\"method\":\"eas-offchain\",\"network\":\"eip155:84532\",\"revokers\":[\"0x00000000000000000000000000000000000000cc\"]}}",
+      "id": "e8ed419f134d5e76ad45128e1b8823d198266e31f1c94bd422ffb41f1cc73cf8"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "expiry-91-days",
+      "base": "evm-base-sepolia",
+      "set": {
+        "expiresAt": "2027-03-16T00:00:00Z"
+      },
+      "code": "bad_lifetime"
+    },
+    {
+      "name": "expiry-under-7-days",
+      "base": "evm-base-sepolia",
+      "set": {
+        "expiresAt": "2026-12-21T23:59:59Z"
+      },
+      "code": "bad_lifetime"
+    },
+    {
+      "name": "unknown-asset",
+      "base": "evm-base-sepolia",
+      "set": {
+        "rules.0.asset": "0x0000000000000000000000000000000000000001"
+      },
+      "code": "bad_rule"
+    },
+    {
+      "name": "unknown-network",
+      "base": "evm-base-sepolia",
+      "set": {
+        "rules.0.network": "eip155:1"
+      },
+      "code": "bad_rule"
+    },
+    {
+      "name": "unknown-top-level-key",
+      "base": "evm-base-sepolia",
+      "set": {
+        "purpose": "buy research"
+      },
+      "code": "unknown_key"
+    },
+    {
+      "name": "unknown-nested-key",
+      "base": "evm-base-sepolia",
+      "set": {
+        "rules.0.windows.0.calendar": true
+      },
+      "code": "unknown_key"
+    },
+    {
+      "name": "bad-nonce-short",
+      "base": "evm-base-sepolia",
+      "set": {
+        "nonce": "0001"
+      },
+      "code": "bad_nonce"
+    },
+    {
+      "name": "bad-nonce-uppercase",
+      "base": "evm-base-sepolia",
+      "set": {
+        "nonce": "000102030405060708090A0B0C0D0E0F"
+      },
+      "code": "bad_nonce"
+    },
+    {
+      "name": "non-canonical-decimal",
+      "base": "evm-base-sepolia",
+      "set": {
+        "rules.0.perTx": "1.0"
+      },
+      "code": "bad_rule"
+    },
+    {
+      "name": "uppercase-evm-address",
+      "base": "evm-base-sepolia",
+      "set": {
+        "agent.address": "0x293FC52947F7C30653C1DA4FA79D2D368F75909C"
+      },
+      "code": "bad_address"
+    },
+    {
+      "name": "unsorted-payees",
+      "base": "evm-base-sepolia",
+      "set": {
+        "rules.0.payTo": [
+          "0x00000000000000000000000000000000000000bb",
+          "0x00000000000000000000000000000000000000aa"
+        ]
+      },
+      "code": "malformed"
+    },
+    {
+      "name": "per-tx-above-window",
+      "base": "evm-base-sepolia",
+      "set": {
+        "rules.0.perTx": "6"
+      },
+      "code": "bad_rule"
+    },
+    {
+      "name": "principal-not-a-revoker",
+      "base": "evm-base-sepolia",
+      "set": {
+        "revocation.revokers": [
+          "0x00000000000000000000000000000000000000cc"
+        ]
+      },
+      "code": "bad_revocation"
+    },
+    {
+      "name": "revocation-off-base",
+      "base": "evm-base-sepolia",
+      "set": {
+        "revocation.network": "eip155:42220"
+      },
+      "code": "bad_revocation"
+    },
+    {
+      "name": "fractional-seconds",
+      "base": "evm-base-sepolia",
+      "set": {
+        "notBefore": "2026-12-15T00:00:00.000Z"
+      },
+      "code": "bad_timestamp"
+    },
+    {
+      "name": "version-2",
+      "base": "evm-base-sepolia",
+      "set": {
+        "v": "2"
+      },
+      "code": "unsupported_version"
+    }
+  ]
+}

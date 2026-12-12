@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  MANDATE_EIP712_DOMAIN, MANDATE_EIP712_TYPES, isMandateError, mandateCanonicalBytes, mandateId, mandateToPolicy,
+  mandateTypedData, normalizeMandate, parseMandate, parseUnsignedMandate, type UnsignedMandate,
+} from '../src/mandate.js';
+import { compilePolicy } from '../src/policy.js';
+
+interface Vectors {
+  valid: { name: string; mandate: UnsignedMandate & { sig?: unknown }; canonical: string; id: string }[];
+  invalid: { name: string; base: string; set: Record<string, unknown>; code: string }[];
+}
+export const VECTORS = JSON.parse(readFileSync(join(import.meta.dir, 'vectors', 'mandate', 'vectors.json'), 'utf8')) as Vectors;
+
+const unsigned = (name: string): UnsignedMandate => {
+  const { sig: _sig, ...m } = structuredClone(VECTORS.valid.find((v) => v.name === name)!.mandate);
+  return m;
+};
+/** Set `a.b.0.c` on a deep copy. */
+export const withPatch = (base: object, set: Record<string, unknown>) => {
+  const out = structuredClone(base) as Record<string, unknown>;
+  for (const [path, value] of Object.entries(set)) {
+    const keys = path.split('.');
+    let o = out as Record<string, unknown>;
+    for (const k of keys.slice(0, -1)) o = o[k] as Record<string, unknown>;
+    o[keys.at(-1)!] = value;
+  }
+  return out;
+};
+const code = (fn: () => unknown) => {
+  try {
+    fn();
+  } catch (e) {
+    return isMandateError(e) ? e.code : `not a MandateError: ${(e as Error).message}`;
+  }
+  return 'accepted';
+};
+const EVM = 'evm-base-sepolia';
+
+describe('mandate vectors: canonical bytes and id', () => {
+  // Golden digests, pinned here too: the canonical strings were written by hand and hashed with `shasum -a 256`.
+  it('pins the golden ids', () => {
+    expect(VECTORS.valid.map((v) => [v.name, v.id])).toEqual([
+      ['evm-base-sepolia', '8d638c7d45c25d10622a3697820be0fda4aaee1601aa2f66b1511c381ad6c008'],
+      ['stellar-testnet', 'e8ed419f134d5e76ad45128e1b8823d198266e31f1c94bd422ffb41f1cc73cf8'],
+    ]);
+  });
+  for (const v of VECTORS.valid) {
+    it(`${v.name}: canonical bytes and id match the hand-written vector`, async () => {
+      expect(new TextDecoder().decode(mandateCanonicalBytes(v.mandate))).toBe(v.canonical);
+      expect(await mandateId(v.mandate)).toBe(v.id);
+    });
+  }
+  it('sig and key order do not change the bytes; any field change does', async () => {
+    const m = unsigned(EVM);
+    const shuffled = Object.fromEntries([...Object.entries(m).reverse(), ['sig', { alg: 'ed25519', value: 'x' }]]);
+    expect(await mandateId(shuffled)).toBe(VECTORS.valid[0]!.id);
+    expect(await mandateId(withPatch(m, { 'rules.0.windows.1.max': '51' }) as never)).not.toBe(VECTORS.valid[0]!.id);
+  });
+});
+
+describe('mandate vectors: invalid documents', () => {
+  for (const v of VECTORS.invalid) {
+    it(`${v.name} → ${v.code}`, () => {
+      const m = withPatch(VECTORS.valid.find((x) => x.name === v.base)!.mandate, v.set);
+      expect(code(() => parseUnsignedMandate(m))).toBe(v.code);
+      expect(code(() => mandateCanonicalBytes(m as never))).toBe(v.code);
+    });
+  }
+});
+
+describe('mandate validation', () => {
+  it('lifetime bounds are inclusive: exactly 7 and exactly 90 days load', () => {
+    expect(code(() => parseUnsignedMandate(withPatch(unsigned(EVM), { expiresAt: '2026-12-22T00:00:00Z' })))).toBe('accepted');
+    expect(code(() => parseUnsignedMandate(unsigned('stellar-testnet')))).toBe('accepted');
+    expect(code(() => parseUnsignedMandate(withPatch(unsigned('stellar-testnet'), { expiresAt: '2027-03-15T00:00:01Z' })))).toBe('bad_lifetime');
+    expect(code(() => parseUnsignedMandate(withPatch(unsigned(EVM), { expiresAt: '2026-12-14T00:00:00Z' })))).toBe('bad_lifetime');
+  });
+  it.each([
+    ['an empty payee list', { 'rules.0.payTo': [] }, 'bad_rule'],
+    ['an empty agentId', { 'agent.agentId': '' }, 'malformed'],
+    ['no rules', { rules: [] }, 'bad_rule'],
+    ['a payee from another chain', { 'rules.0.payTo': ['GCDYTYKXQMRHCRR3OLDSTD36VVPFZGHTDAJKP2PZKWXLPS7AYMQ6Q6YG'] }, 'bad_address'],
+    ['windows out of order', { 'rules.0.windows': [{ seconds: 2592000, max: '50' }, { seconds: 86400, max: '5' }] }, 'bad_rule'],
+    ['a fractional window', { 'rules.0.windows.0.seconds': 86400.5 }, 'bad_rule'],
+    ['an unknown chain', { 'agent.chain': 'ethereum' }, 'bad_chain'],
+    ['an impossible date', { notBefore: '2026-02-30T00:00:00Z' }, 'bad_timestamp'],
+    ['a free-text purpose', { purpose: 'research' }, 'unknown_key'],
+    ['another revocation method', { 'revocation.method': 'stellar-manage-data' }, 'bad_revocation'],
+  ])('rejects %s', (_n, set, expected) => {
+    expect(code(() => parseUnsignedMandate(withPatch(unsigned(EVM), set)))).toBe(expected);
+  });
+  it('a Stellar agent must be an account; a Stellar principal may be a contract (passkey wallet)', () => {
+    const st = unsigned('stellar-testnet');
+    const contract = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
+    expect(code(() => parseUnsignedMandate(withPatch(st, { 'agent.address': contract })))).toBe('bad_address');
+    expect(code(() => parseUnsignedMandate(withPatch(st, { 'principal.address': contract })))).toBe('accepted');
+  });
+  it('rules sort by network then asset, one rule per pair', () => {
+    const m = unsigned(EVM);
+    const stellarRule = unsigned('stellar-testnet').rules[0]!;
+    expect(code(() => parseUnsignedMandate({ ...m, rules: [m.rules[0], stellarRule] }))).toBe('accepted');
+    expect(code(() => parseUnsignedMandate({ ...m, rules: [stellarRule, m.rules[0]] }))).toBe('malformed');
+    expect(code(() => parseUnsignedMandate({ ...m, rules: [m.rules[0], m.rules[0]] }))).toBe('malformed');
+  });
+  it('parseMandate requires a sig with a known alg', () => {
+    expect(code(() => parseMandate(unsigned(EVM)))).toBe('malformed');
+    expect(code(() => parseMandate({ ...unsigned(EVM), sig: { alg: 'rsa', value: 'x' } }))).toBe('bad_sig_alg');
+    expect(code(() => parseMandate({ ...unsigned(EVM), sig: { alg: 'ed25519', value: 'x', extra: 1 } }))).toBe('unknown_key');
+  });
+  it('normalizeMandate puts a sloppy draft in canonical form, and changes nothing canonical', async () => {
+    const m = unsigned(EVM);
+    const sloppy = withPatch(m, {
+      'agent.address': m.agent.address.toUpperCase().replace('0X', '0x'),
+      'rules.0.asset': '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
+      'rules.0.windows': [...m.rules[0]!.windows].reverse(),
+      'rules.0.payTo': [...m.rules[0]!.payTo!, m.rules[0]!.payTo![0]!].reverse(),
+      'revocation.revokers': [...m.revocation.revokers].reverse(),
+    }) as unknown as UnsignedMandate;
+    expect(code(() => parseUnsignedMandate(sloppy))).not.toBe('accepted');
+    expect(await mandateId(normalizeMandate(sloppy))).toBe(VECTORS.valid[0]!.id);
+    expect(normalizeMandate(m)).toEqual(m);
+  });
+});
+
+describe('mandateToPolicy', () => {
+  it('gives the rules and expiry the signer enforces; the policy compiles', () => {
+    const p = mandateToPolicy(unsigned(EVM));
+    expect(p).toEqual({
+      rules: [{
+        network: 'eip155:84532', asset: '0x036cbd53842c5426634e7929541ec2318f3dcf7e', perTx: '1',
+        windows: [{ seconds: 86400, max: '5' }, { seconds: 2592000, max: '50' }],
+        payTo: ['0x00000000000000000000000000000000000000aa', '0x00000000000000000000000000000000000000bb'],
+      }],
+      expiresAt: '2027-01-14T00:00:00Z',
+    });
+    expect(compilePolicy(p).rules[0]!.windows).toHaveLength(2);
+    expect(mandateToPolicy(unsigned('stellar-testnet')).rules[0]).not.toHaveProperty('payTo');
+  });
+});
+
+describe('EIP-712 description', () => {
+  it('is plain data: a name and version, no chainId, no verifyingContract', () => {
+    expect(MANDATE_EIP712_DOMAIN).toEqual({ name: 'AgentEnact Mandate', version: '1' });
+    expect(JSON.parse(JSON.stringify(MANDATE_EIP712_TYPES))).toEqual(MANDATE_EIP712_TYPES);
+  });
+  it('carries the mandate id and every field, absent optionals as empty values', async () => {
+    const td = await mandateTypedData(unsigned('stellar-testnet'));
+    expect(td.primaryType).toBe('Mandate');
+    expect(td.message.mandateId).toBe(`0x${VECTORS.valid[1]!.id}`);
+    expect(td.message.agentId).toBe('');
+    expect(td.message.rules[0]!.payTo).toEqual([]);
+    expect(Object.keys(td.message)).toEqual(MANDATE_EIP712_TYPES.Mandate.map((f) => f.name));
+    expect(Object.keys(td.message.rules[0]!)).toEqual(MANDATE_EIP712_TYPES.Rule.map((f) => f.name));
+    expect(JSON.parse(JSON.stringify(td))).toEqual(td);
+  });
+  it('refuses to describe an invalid mandate', async () => {
+    await expect(mandateTypedData(withPatch(unsigned(EVM), { nonce: 'x' }) as never)).rejects.toThrow(/nonce/);
+  });
+});

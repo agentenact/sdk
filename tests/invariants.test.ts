@@ -11,7 +11,7 @@ function walk(dir: string): string[] {
   });
 }
 
-const CORE = ['record.ts', 'adapter.ts', 'verify.ts', 'index.ts', 'networks.ts', 'policy.ts', 'wallet.ts'].map((f) => join(SRC, f));
+const CORE = ['record.ts', 'adapter.ts', 'verify.ts', 'index.ts', 'networks.ts', 'policy.ts', 'wallet.ts', 'mandate.ts'].map((f) => join(SRC, f));
 
 describe('invariants', () => {
   it('core files import nothing outside this package', () => {
