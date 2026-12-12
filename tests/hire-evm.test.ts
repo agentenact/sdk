@@ -142,6 +142,32 @@ describe('hire on Base Sepolia', () => {
     expect(signed()).toBe(1);
   });
 
+  it('names the mandate on the paid request: AgentEnact-Mandate rides the probe and the request that carries the payment', async () => {
+    reset();
+    const id = 'c0'.repeat(32);
+    const r = await hire(url(), { method: 'POST', body: 'hi', headers: { 'x-trace': '1' } }, {
+      adapter, payer: { secret: payerKey, network: NETWORK }, maxAmount: '0.05', fetch: watching, mandateId: id,
+    });
+    expect(r.paid).not.toBeNull();
+    const paidRequest = seen.find((q) => q.headers.has('PAYMENT-SIGNATURE'))!;
+    expect(paidRequest.headers.get('AgentEnact-Mandate')).toBe(id);
+    expect(paidRequest.headers.get('x-trace')).toBe('1');
+    expect(seen.every((q) => q.headers.get('AgentEnact-Mandate') === id)).toBe(true);
+  });
+
+  it.each([
+    ['uppercase hex', 'C0'.repeat(32)],
+    ['too short', 'c0'.repeat(31)],
+    ['0x-prefixed', `0x${'c0'.repeat(32)}`],
+    ['a header injection', `${'c0'.repeat(32)}\r\nx-evil: 1`],
+  ])('refuses a malformed mandate id (%s) before anything is signed or sent', async (_n, mandateId) => {
+    reset();
+    const e = await pay({ mandateId });
+    expect((e as Error).message).toMatch(/mandateId/);
+    expect(seen).toHaveLength(0);
+    expect(signed()).toBe(0);
+  });
+
   it('pins the asset and the seller case-insensitively', async () => {
     reset();
     const r = await pay({ asset: USDC, payTo: seller.toUpperCase().replace('0X', '0x') });
