@@ -16,3 +16,6 @@ visible diff.
 `fixtures/` holds recorded testnet answers (Horizon JSON, Soroban simulate
 results), captured read-only by `scripts/capture-vector-fixtures.ts`.
 `replay.ts` serves them to the Stellar adapter, so the suite runs offline.
+
+`mandate/` holds the hand-written mandate vectors (see its README), pinned by
+the same manifest.
