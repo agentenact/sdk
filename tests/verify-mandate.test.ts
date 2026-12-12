@@ -14,7 +14,7 @@ import { VECTORS, vectorDraft, vectorMandate } from './mandate-vectors.js';
 const USDC = '0x036cbd53842c5426634e7929541ec2318f3dcf7e';
 const TX = `0x${'ab'.repeat(32)}` as Hex;
 const ID = VECTORS.valid[0]!.id;
-const PAYER = vectorMandate('evm-base-sepolia').agent.address; // the mandate's agent wallet pays
+const PAYER = vectorMandate('evm-base-sepolia').agents[0]!.address; // the mandate's Base agent wallet pays
 const SELLER_KEY = generatePrivateKey();
 const SELLER = privateKeyToAccount(SELLER_KEY).address.toLowerCase();
 let amount = 1_000_000n;
@@ -66,6 +66,20 @@ describe('verifyRecord: the mandate verdict (v0.3)', () => {
     expect(r.ok).toBe(true);
     expect(r.checks).toEqual({ signature: 'pass', settlement: 'pass', timing: 'pass', identity: 'skipped' });
     expect(r.mandate).toEqual({ status: 'ok', mandateId: await mandateId(sellerMandate), revocation: 'not_checked', windows: 'not_checked' });
+  });
+  it('any listed agent may pay: a second Base wallet on the same mandate is ok, matched on chain and address', async () => {
+    const { mandateId } = await import('../src/mandate.js');
+    const other = '0x00000000000000000000000000000000000000dd';
+    const owner = privateKeyToAccount(`0x${Buffer.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('agentenact mandate vector key v1')))).toString('hex')}`);
+    const draft = normalizeMandate({ ...sellerMandate, agents: [...sellerMandate.agents, { chain: 'base', address: other }] } as UnsignedMandate);
+    const two: Mandate = { ...draft, sig: { alg: 'secp256k1-eip712', value: await owner.signTypedData(await mandateTypedData(draft)) } };
+    payer = other;
+    try {
+      const r = await verify(await record({ mandate: await mandateId(two), payer: other }), two);
+      expect(r.mandate?.status).toBe('ok');
+    } finally {
+      payer = PAYER;
+    }
   });
   it('a resolver gets the record\'s mandate id', async () => {
     const { mandateId } = await import('../src/mandate.js');

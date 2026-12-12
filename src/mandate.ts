@@ -39,6 +39,7 @@ export const MANDATE_ID_RE = /^[0-9a-f]{64}$/;
 export const MANDATE_MIN_SECONDS = 7 * 86_400;
 export const MANDATE_MAX_SECONDS = 90 * 86_400;
 export const MAX_MANDATE_RULES = 32;
+export const MAX_MANDATE_AGENTS = 8;
 export const MAX_RULE_WINDOWS = 8;
 export const MAX_RULE_PAYEES = 64;
 export const MAX_REVOKERS = 8;
@@ -58,12 +59,21 @@ export interface MandateRule {
   payTo?: string[];
 }
 
+export interface MandateAgent {
+  chain: Chain;
+  address: string;
+  agentId?: string;
+}
+
 export interface UnsignedMandate {
   v: typeof MANDATE_VERSION;
-  /** Who signs: the on-chain owner of the agent's identity. */
+  /** Who signs: the on-chain owner of every listed agent identity (an agentId's owner; checked by registry reads later, not by this module). */
   principal: { chain: Chain; address: string };
-  /** The paying wallet the signer holds. */
-  agent: { chain: Chain; address: string; agentId?: string };
+  /**
+   * The paying wallets the signer holds, one signature for all of them (a Stellar and a Base wallet, say). Sorted by
+   * chain, then address; unique; 1 to MAX_MANDATE_AGENTS. Every rule's network must be on the chain of one of them.
+   */
+  agents: MandateAgent[];
   /** Sorted by `network`, then `asset`; one rule per pair. */
   rules: MandateRule[];
   /** RFC 3339 UTC, whole seconds, `Z`. Lifetime (expiresAt − notBefore) is 7 to 90 days. */
@@ -104,6 +114,8 @@ const STELLAR_ANY_RE = /^[GC][A-Z2-7]{55}$/;
 const SOLANA_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const AGENT_ID_RE = /^(0|[1-9]\d*)$/;
 
+const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const compareAgents = (a: MandateAgent, b: MandateAgent) => cmp(a.chain, b.chain) || cmp(a.address, b.address);
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 export const isEvmChain = (c: Chain): boolean => EVM_CHAINS.includes(c);
 
@@ -195,25 +207,38 @@ function time(v: unknown, path: string): number {
 
 /** Validate an unsigned mandate (a `sig` key, if present, is ignored). Throws MandateError. Returns a fresh copy. */
 export function parseUnsignedMandate(input: unknown): UnsignedMandate {
-  const m = object(input, 'mandate', ['v', 'principal', 'agent', 'rules', 'notBefore', 'expiresAt', 'nonce', 'revocation', 'sig']);
+  const m = object(input, 'mandate', ['v', 'principal', 'agents', 'rules', 'notBefore', 'expiresAt', 'nonce', 'revocation', 'sig']);
   if (m.v !== MANDATE_VERSION) throw createMandateError('unsupported_version', `unsupported mandate version ${String(m.v)}`);
 
   const p = object(m.principal, 'principal', ['chain', 'address']);
   const pChain = chainOf(p.chain, 'principal.chain');
   const principal = { chain: pChain, address: addressOn(pChain, p.address, 'principal.address', true) };
 
-  const a = object(m.agent, 'agent', ['chain', 'address', 'agentId']);
-  const aChain = chainOf(a.chain, 'agent.chain');
-  const agent: UnsignedMandate['agent'] = { chain: aChain, address: addressOn(aChain, a.address, 'agent.address') };
-  if (a.agentId !== undefined) {
-    if (typeof a.agentId !== 'string' || !AGENT_ID_RE.test(a.agentId)) throw createMandateError('malformed', 'agent.agentId must be a decimal integer string');
-    agent.agentId = a.agentId;
+  if (!Array.isArray(m.agents) || m.agents.length === 0 || m.agents.length > MAX_MANDATE_AGENTS) {
+    throw createMandateError('malformed', `agents must hold 1 to ${MAX_MANDATE_AGENTS} wallets`);
+  }
+  const agents = m.agents.map((x, i): MandateAgent => {
+    const a = object(x, `agents[${i}]`, ['chain', 'address', 'agentId']);
+    const chain = chainOf(a.chain, `agents[${i}].chain`);
+    const agent: MandateAgent = { chain, address: addressOn(chain, a.address, `agents[${i}].address`) };
+    if (a.agentId !== undefined) {
+      if (typeof a.agentId !== 'string' || !AGENT_ID_RE.test(a.agentId)) throw createMandateError('malformed', `agents[${i}].agentId must be a decimal integer string`);
+      agent.agentId = a.agentId;
+    }
+    return agent;
+  });
+  for (let i = 1; i < agents.length; i++) {
+    if (compareAgents(agents[i - 1]!, agents[i]!) >= 0) throw createMandateError('malformed', 'agents must be sorted by chain, then address, and unique');
   }
 
   if (!Array.isArray(m.rules) || m.rules.length === 0 || m.rules.length > MAX_MANDATE_RULES) {
     throw createMandateError('bad_rule', `rules must hold 1 to ${MAX_MANDATE_RULES} rules`);
   }
   const rules = m.rules.map(parseRule);
+  for (const [i, r] of rules.entries()) {
+    const chain = networkFor(r.network).chain;
+    if (!agents.some((a) => a.chain === chain)) throw createMandateError('bad_rule', `rules[${i}] is on ${chain}, where no listed agent pays`);
+  }
   sortedUnique(rules.map((r) => `${r.network} ${r.asset}`), 'rules (by network, then asset)');
 
   const notBefore = time(m.notBefore, 'notBefore');
@@ -246,7 +271,7 @@ export function parseUnsignedMandate(input: unknown): UnsignedMandate {
   }
 
   const out: UnsignedMandate = {
-    v: MANDATE_VERSION, principal, agent, rules,
+    v: MANDATE_VERSION, principal, agents, rules,
     notBefore: m.notBefore as string, expiresAt: m.expiresAt as string, nonce: m.nonce,
     revocation: { method: 'eas-offchain', network: revNetwork, revokers },
   };
@@ -285,12 +310,15 @@ export function normalizeMandate(draft: UnsignedMandate): UnsignedMandate {
     if (r.payTo !== undefined) rule.payTo = uniq(r.payTo.map((a) => evmLower(chain, a)));
     return rule;
   }).sort((x, y) => (`${x.network} ${x.asset}` < `${y.network} ${y.asset}` ? -1 : 1));
-  const agent: UnsignedMandate['agent'] = { chain: draft.agent.chain, address: evmLower(draft.agent.chain, draft.agent.address) };
-  if (draft.agent.agentId !== undefined) agent.agentId = draft.agent.agentId;
+  const agents = draft.agents.map((a): MandateAgent => {
+    const out: MandateAgent = { chain: a.chain, address: evmLower(a.chain, a.address) };
+    if (a.agentId !== undefined) out.agentId = a.agentId;
+    return out;
+  }).sort(compareAgents);
   return parseUnsignedMandate({
     v: draft.v,
     principal: { chain: draft.principal.chain, address: evmLower(draft.principal.chain, draft.principal.address) },
-    agent, rules, notBefore: draft.notBefore, expiresAt: draft.expiresAt, nonce: draft.nonce,
+    agents, rules, notBefore: draft.notBefore, expiresAt: draft.expiresAt, nonce: draft.nonce,
     revocation: { method: draft.revocation.method, network: draft.revocation.network, revokers: uniq(draft.revocation.revokers.map((a) => a.toLowerCase())) },
   });
 }
@@ -299,7 +327,7 @@ export function normalizeMandate(draft: UnsignedMandate): UnsignedMandate {
 
 /**
  * Fixed-order JSON of the validated mandate, `sig` excluded:
- * v, principal{chain,address}, agent{chain,address,agentId?}, rules[{network,asset,perTx,windows[{seconds,max}],payTo?}],
+ * v, principal{chain,address}, agents[{chain,address,agentId?}], rules[{network,asset,perTx,windows[{seconds,max}],payTo?}],
  * notBefore, expiresAt, nonce, revocation{method,network,revokers}.
  */
 export function mandateCanonicalBytes(mandate: UnsignedMandate | Mandate): Uint8Array {
@@ -307,7 +335,7 @@ export function mandateCanonicalBytes(mandate: UnsignedMandate | Mandate): Uint8
   const ordered = {
     v: m.v,
     principal: { chain: m.principal.chain, address: m.principal.address },
-    agent: { chain: m.agent.chain, address: m.agent.address, agentId: m.agent.agentId },
+    agents: m.agents.map((a) => ({ chain: a.chain, address: a.address, agentId: a.agentId })),
     rules: m.rules.map((r) => ({
       network: r.network,
       asset: r.asset,
@@ -360,7 +388,8 @@ export function mandateToPolicy(mandate: UnsignedMandate | Mandate): SpendPolicy
 export const MANDATE_EIP712_DOMAIN = { name: 'AgentEnact Mandate', version: '1' } as const;
 
 /**
- * EIP-712 types. Flat: the principal, agent and revocation objects become prefixed fields. Absent optionals are the
+ * EIP-712 types. Flat where it can be: the principal and revocation objects become prefixed fields; agents, rules and
+ * windows are struct lists. Absent optionals are the
  * empty string (`agentId`) or the empty list (`payTo`), which validation never allows as present values, so the
  * mapping is one-to-one. `mandateId` is the sha256 of the canonical bytes, so the signature commits to every field
  * even if a future field were missing here.
@@ -371,9 +400,7 @@ export const MANDATE_EIP712_TYPES = {
     { name: 'v', type: 'string' },
     { name: 'principalChain', type: 'string' },
     { name: 'principal', type: 'string' },
-    { name: 'agentChain', type: 'string' },
-    { name: 'agent', type: 'string' },
-    { name: 'agentId', type: 'string' },
+    { name: 'agents', type: 'Agent[]' },
     { name: 'rules', type: 'Rule[]' },
     { name: 'notBefore', type: 'string' },
     { name: 'expiresAt', type: 'string' },
@@ -381,6 +408,11 @@ export const MANDATE_EIP712_TYPES = {
     { name: 'revocationMethod', type: 'string' },
     { name: 'revocationNetwork', type: 'string' },
     { name: 'revokers', type: 'string[]' },
+  ],
+  Agent: [
+    { name: 'chain', type: 'string' },
+    { name: 'address', type: 'string' },
+    { name: 'agentId', type: 'string' },
   ],
   Rule: [
     { name: 'network', type: 'string' },
@@ -404,9 +436,7 @@ export interface MandateTypedData {
     v: string;
     principalChain: string;
     principal: string;
-    agentChain: string;
-    agent: string;
-    agentId: string;
+    agents: { chain: string; address: string; agentId: string }[];
     rules: { network: string; asset: string; perTx: string; windows: { seconds: number; max: string }[]; payTo: string[] }[];
     notBefore: string;
     expiresAt: string;
@@ -429,9 +459,7 @@ export async function mandateTypedData(mandate: UnsignedMandate | Mandate): Prom
       v: m.v,
       principalChain: m.principal.chain,
       principal: m.principal.address,
-      agentChain: m.agent.chain,
-      agent: m.agent.address,
-      agentId: m.agent.agentId ?? '',
+      agents: m.agents.map((a) => ({ chain: a.chain, address: a.address, agentId: a.agentId ?? '' })),
       rules: m.rules.map((r) => ({
         network: r.network, asset: r.asset, perTx: r.perTx,
         windows: r.windows.map((w) => ({ seconds: w.seconds, max: w.max })),

@@ -56,6 +56,30 @@ const build = async (o: Partial<PolicySignerOptions> = {}) => {
     evmPaySigner(transport, wallet).signTypedData(auth(value, to, ++n) as never).then(() => 'signed', (e: { reason?: string }) => e.reason);
   return { signer, ledger: ledger as ReturnType<typeof createMemoryLedger>, pay };
 };
+/** A Stellar testnet USDC transfer from kp, signed through the policy signer (SAC auth entry as simulation hands it over). */
+const STELLAR_USDC = 'USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
+const stellarPolicy: SpendPolicy = { rules: [...operator.rules, { network: 'stellar:testnet', asset: STELLAR_USDC, perTx: '1', perWindow: '10' }] };
+const payStellar = (signer: { handle: SignerTransport }, kp: Keypair, amount: bigint): Promise<string | undefined> => {
+  const transport: SignerTransport = async (req) => signer.handle(req);
+    // A SAC transfer exactly as simulation hands it to authorizeEntry; the operator policy would allow it.
+    const entry = new xdr.SorobanAuthorizationEntry({
+      credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(new xdr.SorobanAddressCredentials({
+        address: new Address(kp.publicKey()).toScAddress(), nonce: xdr.Int64.fromString('7'), signatureExpirationLedger: 0, signature: xdr.ScVal.scvVoid(),
+      })),
+      rootInvocation: new xdr.SorobanAuthorizedInvocation({
+        function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(new xdr.InvokeContractArgs({
+          contractAddress: new Address('CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA').toScAddress(),
+          functionName: 'transfer',
+          args: [new Address(kp.publicKey()).toScVal(), new Address(Keypair.random().publicKey()).toScVal(), nativeToScVal(amount, { type: 'i128' })],
+        })),
+        subInvocations: [],
+      }),
+    });
+    return authorizeEntry(entry, async (pre) => {
+      const { signedAuthEntry } = await stellarPaySigner(transport, { network: 'stellar:testnet', address: kp.publicKey() }).signAuthEntry(pre.toXDR('base64'));
+      return Buffer.from(signedAuthEntry, 'base64');
+    }, 1000, Networks.TESTNET).then(() => 'signed', (e: { reason?: string }) => e.reason);
+};
 afterEach(() => {
   clock = NOW;
 });
@@ -83,7 +107,7 @@ describe('enforce: the signer refuses to load without a valid, held, current man
     expect(await loadRefusal(build({ mandate: { mode: 'enforce', mandate: st } }))).toBe('bad_mandate');
   });
   it('a mandate for a wallet the signer does not hold', async () => {
-    const m = await signMandate({ ...draft(), agent: { chain: 'base', address: '0x00000000000000000000000000000000000000dd' } });
+    const m = await signMandate({ ...draft(), agents: [{ chain: 'base', address: '0x00000000000000000000000000000000000000dd' }], rules: [draft().rules[0]!] });
     expect(await loadRefusal(build({ mandate: { mode: 'enforce', mandate: m } }))).toBe('bad_mandate');
   });
   it('before notBefore and at expiresAt', async () => {
@@ -139,33 +163,30 @@ describe('enforce: signing', () => {
   });
   it('another wallet the signer holds has no mandate: nothing signed, nothing counted', async () => {
     const other = Keypair.random();
-    const STELLAR_USDC = 'USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
     const { signer, ledger } = await build({
       keys: [{ network: NETWORK, secret: AGENT_SECRET }, { network: 'stellar:testnet', secret: other.secret() }],
-      policy: { rules: [...operator.rules, { network: 'stellar:testnet', asset: STELLAR_USDC, perTx: '1', perWindow: '10' }] },
+      policy: stellarPolicy,
       mandate: { mode: 'enforce', mandate: await signMandate(draft()) },
     });
-    const transport: SignerTransport = async (req) => signer.handle(req);
-    // A SAC transfer exactly as simulation hands it to authorizeEntry; the operator policy would allow it.
-    const entry = new xdr.SorobanAuthorizationEntry({
-      credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(new xdr.SorobanAddressCredentials({
-        address: new Address(other.publicKey()).toScAddress(), nonce: xdr.Int64.fromString('7'), signatureExpirationLedger: 0, signature: xdr.ScVal.scvVoid(),
-      })),
-      rootInvocation: new xdr.SorobanAuthorizedInvocation({
-        function: xdr.SorobanAuthorizedFunction.sorobanAuthorizedFunctionTypeContractFn(new xdr.InvokeContractArgs({
-          contractAddress: new Address('CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA').toScAddress(),
-          functionName: 'transfer',
-          args: [new Address(other.publicKey()).toScVal(), new Address(Keypair.random().publicKey()).toScVal(), nativeToScVal(100_000n, { type: 'i128' })],
-        })),
-        subInvocations: [],
-      }),
-    });
-    const reason = await authorizeEntry(entry, async (pre) => {
-      const { signedAuthEntry } = await stellarPaySigner(transport, { network: 'stellar:testnet', address: other.publicKey() }).signAuthEntry(pre.toXDR('base64'));
-      return Buffer.from(signedAuthEntry, 'base64');
-    }, 1000, Networks.TESTNET).then(() => 'signed', (e: { reason?: string }) => e.reason);
-    expect(reason).toBe('no_mandate');
+    expect(await payStellar(signer, other, 100_000n)).toBe('no_mandate');
     expect(ledger.entries()).toHaveLength(0);
+  });
+  it('one mandate covers both listed wallets: Base and Stellar sign under their own rule', async () => {
+    const stellarAgent = Keypair.fromRawEd25519Seed(Buffer.from(await seed('agentenact mandate vector agent key v1')));
+    const m = await signMandate(draft());
+    const { signer, ledger, pay } = await build({
+      keys: [{ network: NETWORK, secret: AGENT_SECRET }, { network: 'stellar:testnet', secret: stellarAgent.secret() }],
+      policy: stellarPolicy,
+      mandate: { mode: 'enforce', mandate: m },
+    });
+    expect(await pay(1n * USD)).toBe('signed');
+    expect(await payStellar(signer, stellarAgent, 500_000n)).toBe('signed'); // 0.05: the Stellar rule's perTx
+    expect(await payStellar(signer, stellarAgent, 500_001n)).toBe('over_per_tx');
+    const id = await mandateId(m);
+    expect(ledger.entries().map((e) => [e.network, e.from, e.mandateId])).toEqual([
+      [NETWORK, AGENT, id],
+      ['stellar:testnet', stellarAgent.publicKey(), id],
+    ]);
   });
 });
 

@@ -14,7 +14,7 @@
  *
  * Mandates (`mandate.mode`): `off` signs under `policy` alone, as before. `shadow` signs under `policy` and reports,
  * through `onShadow`, what the owner's signed mandate would refuse. `enforce` fails closed: the signer refuses to load
- * without a mandate whose owner signature verifies, whose `agent.address` is a wallet it holds, and that is inside
+ * without a mandate whose owner signature verifies, that lists at least one wallet it holds in `agents`, and that is inside
  * notBefore/expiresAt; then every signature must fit BOTH the mandate and `policy` (the operator can only tighten),
  * and its ledger entry carries the mandate id. Window counters belong to the wallet, so a new mandate never resets one.
  *
@@ -90,7 +90,7 @@ export interface SignerMandateOptions {
 }
 
 type LoadedMandate =
-  | { ok: true; id: string; chain: string; wallet: string; policy: CompiledPolicy; notBefore: number; expiresAt: number }
+  | { ok: true; id: string; covers(w: WalletInfo): boolean; policy: CompiledPolicy; notBefore: number; expiresAt: number }
   | { ok: false; reason: 'no_mandate' | 'bad_mandate' | 'mandate_expired'; id: string | null };
 
 async function loadMandate(o: SignerMandateOptions, wallets: WalletInfo[], at: Date): Promise<LoadedMandate> {
@@ -98,13 +98,14 @@ async function loadMandate(o: SignerMandateOptions, wallets: WalletInfo[], at: D
   const sig = await verifyMandateSignature(o.mandate, o.verify ?? mandateVerifiers);
   if (!sig.ok) return { ok: false, reason: 'bad_mandate', id: sig.mandateId ?? null };
   const m = parseMandate(o.mandate);
-  const held = wallets.some((w) => networkFor(w.network).chain === m.agent.chain && w.address === m.agent.address);
-  if (!held) return { ok: false, reason: 'bad_mandate', id: sig.mandateId };
+  // A wallet is covered when the mandate lists it (chain and canonical address); the signer must hold at least one.
+  const covers = (w: WalletInfo) => m.agents.some((a) => a.chain === networkFor(w.network).chain && a.address === w.address);
+  if (!wallets.some(covers)) return { ok: false, reason: 'bad_mandate', id: sig.mandateId };
   const notBefore = Date.parse(m.notBefore);
   const expiresAt = Date.parse(m.expiresAt);
   if (at.getTime() < notBefore || at.getTime() >= expiresAt) return { ok: false, reason: 'mandate_expired', id: sig.mandateId };
   return {
-    ok: true, id: sig.mandateId, chain: m.agent.chain, wallet: m.agent.address,
+    ok: true, id: sig.mandateId, covers,
     policy: compilePolicy(mandateToPolicy(m)), notBefore, expiresAt,
   };
 }
@@ -337,7 +338,7 @@ export async function createPolicySigner(opts: PolicySignerOptions): Promise<Pol
   const mandateRefusal = async (s: Signing, intent: SpendIntent, at: Date): Promise<SpendRefusalReason | null> => {
     if (!mandate) return null;
     if (!mandate.ok) return mandate.reason;
-    if (networkFor(s.info.network).chain !== mandate.chain || s.info.address !== mandate.wallet) return 'no_mandate';
+    if (!mandate.covers(s.info)) return 'no_mandate';
     if (at.getTime() < mandate.notBefore || at.getTime() >= mandate.expiresAt) return 'mandate_expired';
     return evaluateSpend(mandate.policy, intent, (since) => ledger.total(intent.network, intent.asset, since, intent.from), at);
   };

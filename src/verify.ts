@@ -207,7 +207,7 @@ async function checkMandate(id: string, s: Settlement, opts: VerifyOptions): Pro
 
     const evm = isEvmChain(s.chain);
     const same = (a: string, b: string) => (evm ? a.toLowerCase() === b.toLowerCase() : a === b);
-    if (m.agent.chain !== s.chain || !same(m.agent.address, s.payer)) return verdict('failed', 'payer_mismatch');
+    if (!m.agents.some((x) => x.chain === s.chain && same(x.address, s.payer))) return verdict('failed', 'payer_mismatch');
     const rule = m.rules.find((r) => networkFor(r.network).chain === s.chain && same(r.asset, s.asset));
     if (!rule) return verdict('failed', 'no_rule');
     const decimals = Object.values(networkFor(rule.network).assets).find((a) => a.asset === rule.asset)!.decimals;

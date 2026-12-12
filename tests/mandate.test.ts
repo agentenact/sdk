@@ -21,8 +21,8 @@ describe('mandate vectors: canonical bytes and id', () => {
   // Golden digests, pinned here too: the canonical strings were written by hand and hashed with `shasum -a 256`.
   it('pins the golden ids', () => {
     expect(VECTORS.valid.map((v) => [v.name, v.id])).toEqual([
-      ['evm-base-sepolia', '8d638c7d45c25d10622a3697820be0fda4aaee1601aa2f66b1511c381ad6c008'],
-      ['stellar-testnet', 'e8ed419f134d5e76ad45128e1b8823d198266e31f1c94bd422ffb41f1cc73cf8'],
+      ['evm-base-sepolia', '36dfde0f3a12df7ef73198c807059d7767634309df509c723b2d1240b5d038a5'],
+      ['stellar-testnet', '78dc06177f2254fc0fa855e721c13039d61a335f75dad54e7c6a9acbcc1c2f79'],
     ]);
   });
   for (const v of VECTORS.valid) {
@@ -58,12 +58,12 @@ describe('mandate validation', () => {
   });
   it.each([
     ['an empty payee list', { 'rules.0.payTo': [] }, 'bad_rule'],
-    ['an empty agentId', { 'agent.agentId': '' }, 'malformed'],
+    ['an empty agentId', { 'agents.0.agentId': '' }, 'malformed'],
     ['no rules', { rules: [] }, 'bad_rule'],
     ['a payee from another chain', { 'rules.0.payTo': ['GCDYTYKXQMRHCRR3OLDSTD36VVPFZGHTDAJKP2PZKWXLPS7AYMQ6Q6YG'] }, 'bad_address'],
     ['windows out of order', { 'rules.0.windows': [{ seconds: 2592000, max: '50' }, { seconds: 86400, max: '5' }] }, 'bad_rule'],
     ['a fractional window', { 'rules.0.windows.0.seconds': 86400.5 }, 'bad_rule'],
-    ['an unknown chain', { 'agent.chain': 'ethereum' }, 'bad_chain'],
+    ['an unknown chain', { 'agents.0.chain': 'ethereum' }, 'bad_chain'],
     ['an impossible date', { notBefore: '2026-02-30T00:00:00Z' }, 'bad_timestamp'],
     ['a free-text purpose', { purpose: 'research' }, 'unknown_key'],
     ['another revocation method', { 'revocation.method': 'stellar-manage-data' }, 'bad_revocation'],
@@ -73,7 +73,7 @@ describe('mandate validation', () => {
   it('a Stellar agent must be an account; a Stellar principal may be a contract (passkey wallet)', () => {
     const st = unsigned('stellar-testnet');
     const contract = 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA';
-    expect(code(() => parseUnsignedMandate(withPatch(st, { 'agent.address': contract })))).toBe('bad_address');
+    expect(code(() => parseUnsignedMandate(withPatch(st, { 'agents.0.address': contract })))).toBe('bad_address');
     expect(code(() => parseUnsignedMandate(withPatch(st, { 'principal.address': contract })))).toBe('accepted');
   });
   it('rules sort by network then asset, one rule per pair', () => {
@@ -91,7 +91,7 @@ describe('mandate validation', () => {
   it('normalizeMandate puts a sloppy draft in canonical form, and changes nothing canonical', async () => {
     const m = unsigned(EVM);
     const sloppy = withPatch(m, {
-      'agent.address': m.agent.address.toUpperCase().replace('0X', '0x'),
+      'agents.0.address': m.agents[0]!.address.toUpperCase().replace('0X', '0x'),
       'rules.0.asset': '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
       'rules.0.windows': [...m.rules[0]!.windows].reverse(),
       'rules.0.payTo': [...m.rules[0]!.payTo!, m.rules[0]!.payTo![0]!].reverse(),
@@ -111,9 +111,10 @@ describe('mandateToPolicy', () => {
         network: 'eip155:84532', asset: '0x036cbd53842c5426634e7929541ec2318f3dcf7e', perTx: '1',
         windows: [{ seconds: 86400, max: '5' }, { seconds: 2592000, max: '50' }],
         payTo: ['0x00000000000000000000000000000000000000aa', '0x00000000000000000000000000000000000000bb'],
-      }],
+      }, unsigned(EVM).rules[1]],
       expiresAt: '2027-01-14T00:00:00Z',
     });
+    expect(p.rules[1]).toMatchObject({ network: 'stellar:testnet', perTx: '0.05' });
     expect(compilePolicy(p).rules[0]!.windows).toHaveLength(2);
     expect(mandateToPolicy(unsigned('stellar-testnet')).rules[0]).not.toHaveProperty('payTo');
   });
@@ -128,7 +129,8 @@ describe('EIP-712 description', () => {
     const td = await mandateTypedData(unsigned('stellar-testnet'));
     expect(td.primaryType).toBe('Mandate');
     expect(td.message.mandateId).toBe(`0x${VECTORS.valid[1]!.id}`);
-    expect(td.message.agentId).toBe('');
+    expect(td.message.agents).toEqual([{ chain: 'stellar', address: 'GBKIQBRHZJSJEZEHDPOGIP26B7HIBPFEIF4OYYWOC4QUXNPO3DYNMT4M', agentId: '' }]);
+    expect(Object.keys(td.message.agents[0]!)).toEqual(MANDATE_EIP712_TYPES.Agent.map((f) => f.name));
     expect(td.message.rules[0]!.payTo).toEqual([]);
     expect(Object.keys(td.message)).toEqual(MANDATE_EIP712_TYPES.Mandate.map((f) => f.name));
     expect(Object.keys(td.message.rules[0]!)).toEqual(MANDATE_EIP712_TYPES.Rule.map((f) => f.name));
@@ -156,8 +158,8 @@ describe('verifyMandateSignature', () => {
     const { verifyMandateSignature, verifiers } = await load();
     const edits: Record<string, unknown>[] = [
       { 'principal.address': '0x00000000000000000000000000000000000000cc' },
-      { 'agent.address': '0x00000000000000000000000000000000000000dd' },
-      { 'agent.agentId': '1235' },
+      { 'agents.0.address': '0x00000000000000000000000000000000000000dd' },
+      { 'agents.0.agentId': '1235' },
       { 'rules.0.perTx': '2' },
       { 'rules.0.windows.0.seconds': 86401 },
       { 'rules.0.windows.1.max': '51' },
