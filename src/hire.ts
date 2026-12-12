@@ -48,7 +48,7 @@ export interface HireOptions {
   /**
    * The id (64 lowercase hex, `mandateId` from `agentenact/mandate`) of the owner's mandate this payment is made
    * under. Sent as `AgentEnact-Mandate` on the request, so on the paid retry too. A malformed id is refused before
-   * anything is signed or sent.
+   * anything is signed or sent. The returned record must be v0.3 carrying the same id, or `consistent` is false.
    */
   mandateId?: string;
 }
@@ -233,6 +233,11 @@ export async function hire(
   if (record.output.sha256 !== (await sha256Hex(output))) problems.push('output hash mismatch');
   if (!settlement) problems.push('no PAYMENT-RESPONSE header');
   else if (record.settlement.ref !== settlement.transaction) problems.push('settlement ref mismatch');
+  // We named a mandate: the seller's record must carry exactly that id (v0.3). Reported, never thrown: money may have moved.
+  if (opts.mandateId !== undefined) {
+    if (record.v !== '0.3' || !record.mandate) problems.push('record does not carry the mandate sent');
+    else if (record.mandate.sha256 !== opts.mandateId) problems.push('record carries another mandate');
+  }
 
   const verification = await verifyRecord(record, opts.adapter, opts.windowSeconds ? { windowSeconds: opts.windowSeconds } : {});
   if (!verification.ok && verification.failure) {
