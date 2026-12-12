@@ -194,7 +194,7 @@ describe('v0.2 skills', () => {
   });
 });
 
-describe('v0.3 mandate', () => {
+describe('v0.3 mandate and config', () => {
   const S1 = { id: 'acme/skills/stellar-payments', sha256: 'd'.repeat(64) };
   const S2 = { id: 'aaa/skills/horizon-reads', sha256: 'e'.repeat(64) };
   const MANDATE = '8d638c7d45c25d10622a3697820be0fda4aaee1601aa2f66b1511c381ad6c008';
@@ -223,8 +223,33 @@ describe('v0.3 mandate', () => {
     const d = bytesToHex(await recordDigest(V03));
     expect(bytesToHex(await recordDigest({ ...V03, mandate: { sha256: 'f'.repeat(64) } }))).not.toBe(d);
   });
+  const CONFIG = 'f'.repeat(64);
+  const withConfig = (canonical: string, keepMandate: boolean) =>
+    canonical.replace(`"mandate":{"sha256":"${MANDATE}"},`, `${keepMandate ? `"mandate":{"sha256":"${MANDATE}"},` : ''}"config":{"sha256":"${CONFIG}"},`);
+  it('golden: config only, config after skills and before settlement', async () => {
+    const { mandate: _m, ...noMandate } = V03;
+    const rec = { ...noMandate, config: { sha256: CONFIG } };
+    expect(new TextDecoder().decode(canonicalBytes(rec))).toBe(withConfig(V03_CANONICAL, false));
+    expect(bytesToHex(await recordDigest(rec))).toBe('841a0e037ee6c81f8e601bc2d2f18218b4e6984b10269dfa9750a409ec8aab5f');
+  });
+  it('golden: mandate and config, in that order', async () => {
+    const rec = { ...V03, config: { sha256: CONFIG } };
+    expect(new TextDecoder().decode(canonicalBytes(rec))).toBe(withConfig(V03_CANONICAL, true));
+    expect(bytesToHex(await recordDigest(rec))).toBe('0b92c90492fd586f8030232060957392f8a631eb86d15bdc2858f6fa13816426');
+  });
+  it('a v0.3 with neither mandate nor config is malformed; v0.1/v0.2 ignore a config key', async () => {
+    const { mandate: _m, ...neither } = V03;
+    expect(() => parseUnsignedRecord(neither)).toThrow(expect.objectContaining({ code: 'malformed' }));
+    expect(bytesToHex(await recordDigest({ ...V02, config: { sha256: CONFIG } }))).toBe(bytesToHex(await recordDigest(V02)));
+  });
   it.each([
-    ['missing', undefined],
+    ['uppercase', { sha256: CONFIG.toUpperCase() }],
+    ['an extra key', { sha256: CONFIG, uri: 'https://x' }],
+    ['a bare string', CONFIG],
+  ])('rejects a config that is %s', (_n, config) => {
+    expect(() => parseUnsignedRecord({ ...V03, config })).toThrow(expect.objectContaining({ code: 'bad_config' }));
+  });
+  it.each([
     ['uppercase', { sha256: MANDATE.toUpperCase() }],
     ['short', { sha256: MANDATE.slice(2) }],
     ['an extra key', { sha256: MANDATE, network: 'eip155:8453' }],

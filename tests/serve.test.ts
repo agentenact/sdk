@@ -232,6 +232,28 @@ describe('createEnactServer: AgentEnact-Mandate', () => {
     expect(await res.json()).toEqual({ error: 'record_failed', transaction: TX });
     expect(x.settled).toBe(1);
   });
+  it('config: every record is v0.3 carrying it, alone or next to the buyer\'s mandate', async () => {
+    const CONFIG = '9'.repeat(64);
+    const handler = await createEnactServer({
+      network: 'stellar:pubnet', agent: { address: AGENT, secret: new Uint8Array(32) }, adapter: fakeAdapter(), price: '$0.001',
+      facilitator: { url: 'https://example.invalid', apiKey: 'k' }, resource: 'https://agent.example/echo', handler: echo, x402: fakeX402(),
+      now: () => new Date('2026-09-02T10:00:00Z'), config: CONFIG,
+    });
+    const alone = decodeRecordHeader((await handler(post('hi', { 'PAYMENT-SIGNATURE': 'good' }))).headers.get(ENACTMENT_HEADER)!);
+    expect(alone).toMatchObject({ v: '0.3', skills: [], config: { sha256: CONFIG } });
+    expect(alone).not.toHaveProperty('mandate');
+    expect((await verifyRecord(alone, fakeAdapter())).ok).toBe(true);
+    const both = decodeRecordHeader((await handler(post('hi', { 'PAYMENT-SIGNATURE': 'good', 'AgentEnact-Mandate': MANDATE }))).headers.get(ENACTMENT_HEADER)!);
+    expect(both).toMatchObject({ v: '0.3', mandate: { sha256: MANDATE }, config: { sha256: CONFIG } });
+  });
+  it('a malformed config throws at construction, before any request', async () => {
+    for (const config of ['9'.repeat(63), 'A'.repeat(64), `0x${'9'.repeat(64)}`]) {
+      await expect(createEnactServer({
+        network: 'stellar:pubnet', agent: { address: AGENT, secret: new Uint8Array(32) }, adapter: fakeAdapter(), price: '$0.001',
+        facilitator: { url: 'https://example.invalid', apiKey: 'k' }, resource: 'https://agent.example/echo', handler: echo, x402: fakeX402(), config,
+      })).rejects.toThrow(/config/);
+    }
+  });
   it('without the header nothing changes: v0.1, no mandate field', async () => {
     const res = await (await server(fakeX402()))(post('hi', { 'PAYMENT-SIGNATURE': 'good' }));
     const record = decodeRecordHeader(res.headers.get(ENACTMENT_HEADER)!);
