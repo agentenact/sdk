@@ -19,6 +19,7 @@ const SELLER_KEY = generatePrivateKey();
 const SELLER = privateKeyToAccount(SELLER_KEY).address.toLowerCase();
 let amount = 1_000_000n;
 let payer = PAYER;
+let blockAt = '2026-12-20T11:59:50Z';
 
 const chain: EvmReadClient = {
   async getTransactionReceipt({ hash }) {
@@ -28,7 +29,7 @@ const chain: EvmReadClient = {
       logs: [{ address: USDC, topics: [keccak256(toHex('Transfer(address,address,uint256)')), pad(payer as Hex), pad(SELLER as Hex)], data: encodeAbiParameters([{ type: 'uint256' }], [amount]) }],
     };
   },
-  async getBlock() { return { timestamp: BigInt(Date.parse('2026-12-20T11:59:50Z') / 1000) }; },
+  async getBlock() { return { timestamp: BigInt(Date.parse(blockAt) / 1000) }; },
   async readContract() { return SELLER; },
 };
 const adapter = createEvmAdapter({ network: 'eip155:84532', client: chain });
@@ -98,7 +99,8 @@ describe('verifyRecord: the mandate verdict (v0.3)', () => {
     ['a payer other than the mandate agent', async () => { payer = '0x00000000000000000000000000000000000000dd'; return [await record({ payer })]; }, 'payer_mismatch'],
     ['an amount over perTx', async () => { amount = 1_000_001n; return [await record({ amount: '1.000001' })]; }, 'over_per_tx'],
     ['a payee outside payTo (the record signer)', async () => [await record()], 'pay_to_not_allowed'],
-    ['issued before notBefore', async () => [await record({ issuedAt: '2026-12-14T23:59:59Z' })], 'outside_validity'],
+    // Judged on the chain's settlement time: a seller-written issuedAt cannot move a payment into the window.
+    ['settled before notBefore', async () => { blockAt = '2026-12-14T23:59:00Z'; return [await record({ issuedAt: '2026-12-15T00:00:30Z' })]; }, 'outside_validity'],
   ];
   for (const [name, make, reason] of cases) {
     it(`failed: ${name} → ${reason}`, async () => {
@@ -114,8 +116,23 @@ describe('verifyRecord: the mandate verdict (v0.3)', () => {
       expect(r.mandate).toMatchObject({ status: 'failed', reason });
       amount = 1_000_000n;
       payer = PAYER;
+      blockAt = '2026-12-20T11:59:50Z';
     });
   }
+  it('skipped, never ok, when a record check fails: no verdict on unverified data', async () => {
+    const { mandateId } = await import('../src/mandate.js');
+    const id = await mandateId(sellerMandate);
+    const rec = await record({ mandate: id });
+    const tampered = { ...rec, settlement: { ...rec.settlement, amount: '0.500000' } }; // signature no longer matches
+    const r = await verify(tampered, sellerMandate);
+    expect(r.ok).toBe(false);
+    expect(r.mandate).toEqual({ status: 'skipped', mandateId: id, revocation: 'not_checked', windows: 'not_checked' });
+    blockAt = '2026-12-20T09:00:00Z'; // issuedAt is 3 h after settlement: the timing check fails
+    const late = await verify(await record({ mandate: id }), sellerMandate);
+    blockAt = '2026-12-20T11:59:50Z';
+    expect(late.checks.timing).toBe('fail');
+    expect(late.mandate?.status).toBe('skipped');
+  });
   it('no verdict for v0.1 and v0.2 records, even with a mandate supplied', async () => {
     const v2 = await signRecord({ ...(await record()), v: '0.2' } as UnsignedEnactmentRecord, adapter, hexToBytes(SELLER_KEY.slice(2)));
     const r = await verify(v2);

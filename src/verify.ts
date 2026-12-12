@@ -24,13 +24,16 @@ export type MandateCheckReason =
   | 'bad_amount' | 'over_per_tx' | 'pay_to_not_allowed' | 'outside_validity';
 
 /**
- * The fifth check, for a v0.3 record only: does the buyer's mandate the record names allow this payment?
+ * The fifth check, for a v0.3 record only: does the buyer's mandate the record names allow this payment? It runs only
+ * after the four record checks pass, and judges the VERIFIED settlement: its payer, payee, amount, asset and chain time
+ * (notBefore ≤ settlement time < expiresAt), never the seller-written issuedAt.
  * `not_supplied` when the caller gave no mandate (or its resolver found none). Revocation and window totals need
  * chain reads and the buyer's ledger; this version reports them `not_checked`. It never changes `ok`, which stays the
  * verdict of the four record checks.
  */
 export interface MandateVerdict {
-  status: 'ok' | 'failed' | 'not_supplied';
+  /** `skipped` when one of the four record checks failed: a mandate is never judged against unverified data. */
+  status: 'ok' | 'failed' | 'not_supplied' | 'skipped';
   reason?: MandateCheckReason;
   /** The id the record carries. */
   mandateId: string;
@@ -104,6 +107,10 @@ export async function verifyRecord(
     identity: 'skipped',
   };
   let mandate: MandateVerdict | undefined;
+  const skippedMandate = (r: EnactmentRecord): MandateVerdict | undefined =>
+    r.v === '0.3' && r.mandate
+      ? { status: 'skipped', mandateId: r.mandate.sha256, revocation: 'not_checked', windows: 'not_checked' }
+      : undefined;
   const fail = (failure: VerifyFailure, settlement?: Settlement): VerifyResult => {
     if (failure.check !== 'record') checks[failure.check] = 'fail';
     return {
@@ -120,8 +127,8 @@ export async function verifyRecord(
     const e = err as { code?: EnactmentErrorCode; message?: string };
     return fail({ check: 'record', reason: e.code ?? 'malformed', message: e.message ?? 'invalid record' });
   }
-  // Needs no chain read, so it is reported whatever the four checks find.
-  if (record.v === '0.3' && record.mandate) mandate = await checkMandate(record, record.mandate.sha256, opts);
+  // Until the four checks pass, the mandate verdict is `skipped`.
+  mandate = skippedMandate(record);
 
   // 1. signature
   if (record.agent.chain !== adapter.chain) return fail({ check: 'signature', reason: 'chain_mismatch' });
@@ -165,6 +172,7 @@ export async function verifyRecord(
     checks.identity = 'pass';
   }
 
+  if (record.v === '0.3' && record.mandate) mandate = await checkMandate(record.mandate.sha256, settlement, opts);
   return mandate ? { ok: true, checks, settlement, mandate } : { ok: true, checks, settlement };
 }
 
@@ -174,7 +182,8 @@ function baseUnits(amount: string, decimals: number): bigint {
   return parseUnits(trimmed, decimals);
 }
 
-async function checkMandate(record: EnactmentRecord, id: string, opts: VerifyOptions): Promise<MandateVerdict> {
+/** `s` is the settlement read from the chain and matched to the record: its payee is the record's signer. */
+async function checkMandate(id: string, s: Settlement, opts: VerifyOptions): Promise<MandateVerdict> {
   const verdict = (status: MandateVerdict['status'], reason?: MandateCheckReason): MandateVerdict => ({
     status, ...(reason ? { reason } : {}), mandateId: id, revocation: 'not_checked', windows: 'not_checked',
   });
@@ -196,7 +205,6 @@ async function checkMandate(record: EnactmentRecord, id: string, opts: VerifyOpt
     const sig = await verifyMandateSignature(m, opts.mandateVerifiers ?? {});
     if (!sig.ok) return verdict('failed', sig.reason);
 
-    const s = record.settlement;
     const evm = isEvmChain(s.chain);
     const same = (a: string, b: string) => (evm ? a.toLowerCase() === b.toLowerCase() : a === b);
     if (m.agent.chain !== s.chain || !same(m.agent.address, s.payer)) return verdict('failed', 'payer_mismatch');
@@ -211,8 +219,8 @@ async function checkMandate(record: EnactmentRecord, id: string, opts: VerifyOpt
     }
     if (amount <= 0n) return verdict('failed', 'bad_amount');
     if (amount > parseUnits(rule.perTx, decimals)) return verdict('failed', 'over_per_tx');
-    if (rule.payTo && !rule.payTo.some((p) => same(p, record.agent.address))) return verdict('failed', 'pay_to_not_allowed');
-    const at = Date.parse(record.issuedAt);
+    if (rule.payTo && !rule.payTo.some((p) => same(p, s.payee))) return verdict('failed', 'pay_to_not_allowed');
+    const at = Date.parse(s.at);
     if (at < Date.parse(m.notBefore) || at >= Date.parse(m.expiresAt)) return verdict('failed', 'outside_validity');
     return verdict('ok');
   } catch {
