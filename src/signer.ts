@@ -25,7 +25,19 @@ import {
   type SpendIntent, type SpendLedger, type SpendPolicy,
 } from './policy.js';
 import { sha256 } from './record.js';
+import type { MandateVerifiers } from './mandate.js';
 import type { SignRequest, SignResponse, WalletInfo, WireTypedData } from './wallet.js';
+
+/**
+ * The chain code `verifyMandateSignature` needs: EIP-712 through the EVM adapter (viem), ed25519 through the Stellar
+ * adapter (stellar-sdk). Each adapter, and its optional peer, loads only when a mandate from that chain is checked.
+ */
+export const mandateVerifiers: MandateVerifiers = {
+  eip712: async (typedData, signature, address) =>
+    (await import('./adapters/evm.js')).verifyMandateTypedData(typedData, signature, address),
+  ed25519: async (message, signature, address) =>
+    (await import('./adapters/stellar.js')).verifyMandateEd25519(message, signature, address),
+};
 
 /** EVM authorizations may stay valid at most this long by default (the x402 default timeout). */
 export const DEFAULT_MAX_VALIDITY_SECONDS = 300;

@@ -159,3 +159,70 @@ describe('EIP-712 description', () => {
     await expect(mandateTypedData(withPatch(unsigned(EVM), { nonce: 'x' }) as never)).rejects.toThrow(/nonce/);
   });
 });
+
+describe('verifyMandateSignature', () => {
+  // Imported here so the zero-dep checks above never load a chain SDK.
+  const load = async () => ({
+    ...(await import('../src/mandate.js')),
+    verifiers: (await import('../src/signer.js')).mandateVerifiers,
+  });
+  const signed = (name: string) => structuredClone(VECTORS.valid.find((v) => v.name === name)!.mandate);
+
+  it('accepts both pinned vector signatures: EVM EIP-712 and Stellar ed25519 over the id', async () => {
+    const { verifyMandateSignature, verifiers } = await load();
+    expect(await verifyMandateSignature(signed(EVM), verifiers)).toEqual({ ok: true, mandateId: VECTORS.valid[0]!.id });
+    expect(await verifyMandateSignature(signed('stellar-testnet'), verifiers)).toEqual({ ok: true, mandateId: VECTORS.valid[1]!.id });
+  });
+  it('fails when any signed field changes: the typed data is rebuilt from the mandate, never taken from outside', async () => {
+    const { verifyMandateSignature, verifiers } = await load();
+    const edits: Record<string, unknown>[] = [
+      { 'principal.address': '0x00000000000000000000000000000000000000cc' },
+      { 'agent.address': '0x00000000000000000000000000000000000000dd' },
+      { 'agent.agentId': '1235' },
+      { 'rules.0.perTx': '2' },
+      { 'rules.0.windows.0.seconds': 86401 },
+      { 'rules.0.windows.1.max': '51' },
+      { 'rules.0.payTo': ['0x00000000000000000000000000000000000000aa'] },
+      { notBefore: '2026-12-15T00:00:01Z' },
+      { expiresAt: '2027-01-14T00:00:01Z' },
+      { nonce: '000102030405060708090a0b0c0d0e10' },
+      { 'revocation.network': 'eip155:8453' },
+      { 'revocation.revokers': ['0xa0bf3e62a8166d44c9ab79426e1ee8be24f6fac2'] },
+    ];
+    for (const set of edits) {
+      expect({ set, r: await verifyMandateSignature(withPatch(signed(EVM), set), verifiers) }).toMatchObject({ r: { ok: false, reason: 'bad_signature' } });
+    }
+    const st = withPatch(signed('stellar-testnet'), { 'rules.0.perTx': '0.04' });
+    expect(await verifyMandateSignature(st, verifiers)).toMatchObject({ ok: false, reason: 'bad_signature' });
+  });
+  it('a signature by someone other than the principal fails', async () => {
+    const { verifyMandateSignature, verifiers, mandateTypedData } = await load();
+    const { privateKeyToAccount, generatePrivateKey } = await import('viem/accounts');
+    const m = signed(EVM);
+    m.sig = { alg: 'secp256k1-eip712', value: await privateKeyToAccount(generatePrivateKey()).signTypedData(await mandateTypedData(m)) };
+    expect(await verifyMandateSignature(m, verifiers)).toMatchObject({ ok: false, reason: 'bad_signature' });
+  });
+  it('an alg for the other chain, or garbage, is a bad signature; never a throw', async () => {
+    const { verifyMandateSignature, verifiers } = await load();
+    const evm = signed(EVM);
+    expect(await verifyMandateSignature({ ...evm, sig: { alg: 'ed25519', value: evm.sig!.value } }, verifiers)).toMatchObject({ reason: 'bad_signature' });
+    expect(await verifyMandateSignature({ ...evm, sig: { alg: 'secp256k1-eip712', value: '0xzz' } }, verifiers)).toMatchObject({ reason: 'bad_signature' });
+    const st = signed('stellar-testnet');
+    expect(await verifyMandateSignature({ ...st, sig: { alg: 'ed25519', value: 'ab' } }, verifiers)).toMatchObject({ reason: 'bad_signature' });
+  });
+  it('passkey (Stellar C…) and Solana principals, and a missing verifier, are unsupported signers', async () => {
+    const { verifyMandateSignature, verifiers } = await load();
+    const passkey = withPatch(signed('stellar-testnet'), { 'principal.address': 'CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA' });
+    expect(await verifyMandateSignature(passkey, verifiers)).toMatchObject({ ok: false, reason: 'unsupported_signer' });
+    const solana = withPatch(signed('stellar-testnet'), { principal: { chain: 'solana', address: '4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU' } });
+    expect(await verifyMandateSignature(solana, verifiers)).toMatchObject({ ok: false, reason: 'unsupported_signer' });
+    expect(await verifyMandateSignature(signed(EVM), {})).toMatchObject({ ok: false, reason: 'unsupported_signer' });
+  });
+  it('an invalid document is bad_mandate before any signature check', async () => {
+    const { verifyMandateSignature } = await load();
+    let called = false;
+    const spy = { eip712: async () => ((called = true), true) };
+    expect(await verifyMandateSignature(withPatch(signed(EVM), { expiresAt: '2027-03-16T00:00:00Z' }), spy)).toEqual({ ok: false, reason: 'bad_mandate' });
+    expect(called).toBe(false);
+  });
+});

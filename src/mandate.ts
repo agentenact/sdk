@@ -17,7 +17,7 @@
  *   AP2 mandate expiry                → `expiresAt` (with `notBefore`)
  * AP2 has no asset or address fields; `network` and `asset` are ours. There is no free-text purpose field.
  *
- * Signatures:
+ * Signatures (checked by `verifyMandateSignature`, with the chain code injected):
  *   EVM principal     → `secp256k1-eip712`: EIP-712 typed data (`mandateTypedData`), 0x-hex signature.
  *   Stellar G… owner  → `ed25519` over the 32-byte mandate id, hex signature.
  *   Stellar C… passkey, Solana, ERC-1271 smart wallets → `unsupported_signer` for now.
@@ -27,7 +27,7 @@
  *
  * Zero dependencies: this file knows the network table, the policy compiler and sha256, nothing else.
  */
-import { CHAINS, bytesToHex, sha256, type Chain } from './record.js';
+import { CHAINS, bytesToHex, hexToBytes, sha256, type Chain } from './record.js';
 import { networkFor, type Caip2 } from './networks.js';
 import { compilePolicy, type SpendPolicy } from './policy.js';
 
@@ -166,8 +166,8 @@ function parseRule(v: unknown, i: number): MandateRule {
   }
   const windows = r.windows.map((w, j) => {
     const o = object(w, `${path}.windows[${j}]`, ['seconds', 'max']);
-    if (typeof o.seconds !== 'number' || !Number.isSafeInteger(o.seconds) || o.seconds < 1) {
-      throw createMandateError('bad_rule', `${path}.windows[${j}].seconds must be a positive integer`);
+    if (typeof o.seconds !== 'number' || !Number.isInteger(o.seconds) || o.seconds < 1 || o.seconds > 0xffffffff) {
+      throw createMandateError('bad_rule', `${path}.windows[${j}].seconds must be an integer from 1 to 2^32-1 (EIP-712 uint32)`);
     }
     return { seconds: o.seconds, max: decimal(o.max, `${path}.windows[${j}].max`) };
   });
@@ -390,7 +390,7 @@ export const MANDATE_EIP712_TYPES = {
     { name: 'payTo', type: 'string[]' },
   ],
   Window: [
-    { name: 'seconds', type: 'uint64' },
+    { name: 'seconds', type: 'uint32' },
     { name: 'max', type: 'string' },
   ],
 } as const;
@@ -445,4 +445,55 @@ export async function mandateTypedData(mandate: UnsignedMandate | Mandate): Prom
       revokers: [...m.revocation.revokers],
     },
   };
+}
+
+// ─── signature ──────────────────────────────────────────────────────────────
+
+/**
+ * The chain code a signature check needs, injected so this file imports none. `agentenact/signer` exports
+ * `mandateVerifiers`, which loads the EVM and Stellar adapters lazily.
+ */
+export interface MandateVerifiers {
+  /** True when `signature` (0x hex) over `typedData` recovers to `address`. EOA only. */
+  eip712?(typedData: MandateTypedData, signature: string, address: string): Promise<boolean>;
+  /** True when `signature` (hex) is a valid ed25519 signature of `message` (the 32-byte id) by the G… `address`. */
+  ed25519?(message: Uint8Array, signature: string, address: string): Promise<boolean>;
+}
+
+export type MandateSignatureResult =
+  | { ok: true; mandateId: string }
+  | { ok: false; reason: 'bad_mandate' | 'bad_signature' | 'unsupported_signer'; mandateId?: string };
+
+/**
+ * Check the principal's signature on a mandate. Never throws. `bad_mandate`: the document fails validation.
+ * `unsupported_signer`: a passkey (Stellar C…), Solana or other principal this version cannot check, or no verifier
+ * injected for the chain. `bad_signature`: anything else that does not verify, including an alg for the wrong chain.
+ */
+export async function verifyMandateSignature(input: unknown, deps: MandateVerifiers): Promise<MandateSignatureResult> {
+  let m: Mandate;
+  let id: string;
+  try {
+    m = parseMandate(input);
+    id = await mandateId(m);
+  } catch {
+    return { ok: false, reason: 'bad_mandate' };
+  }
+  const { chain, address } = m.principal;
+  try {
+    if (isEvmChain(chain)) {
+      if (!deps.eip712) return { ok: false, reason: 'unsupported_signer', mandateId: id };
+      if (m.sig.alg !== 'secp256k1-eip712') return { ok: false, reason: 'bad_signature', mandateId: id };
+      const ok = await deps.eip712(await mandateTypedData(m), m.sig.value, address);
+      return ok ? { ok: true, mandateId: id } : { ok: false, reason: 'bad_signature', mandateId: id };
+    }
+    if (chain === 'stellar' && STELLAR_ACCOUNT_RE.test(address)) {
+      if (!deps.ed25519) return { ok: false, reason: 'unsupported_signer', mandateId: id };
+      if (m.sig.alg !== 'ed25519') return { ok: false, reason: 'bad_signature', mandateId: id };
+      const ok = await deps.ed25519(hexToBytes(id), m.sig.value, address);
+      return ok ? { ok: true, mandateId: id } : { ok: false, reason: 'bad_signature', mandateId: id };
+    }
+    return { ok: false, reason: 'unsupported_signer', mandateId: id };
+  } catch {
+    return { ok: false, reason: 'bad_signature', mandateId: id };
+  }
 }
