@@ -4,7 +4,8 @@
  * Order is the invariant:  verify → run handler in memory → settle → sign → send.
  *  - handler throws   → 500, NOT settled (payer keeps their money)
  *  - settle fails     → 402, output discarded (no free output)
- *  - facilitator throws (verify or settle, auth function included) → 502, nothing settled, no output
+ *  - facilitator throws at verify (auth function included) → 502, nothing settled, no output; at settle → 502
+ *    `settlement_unconfirmed`: the payment may have landed, so no record is signed and no output is sent
  *  - success          → 200 + PAYMENT-RESPONSE + Enactment-Record bound to the real tx hash
  *
  * Built on @x402/core primitives, not @x402/express: the express middleware settles
