@@ -3,9 +3,9 @@ import { RECORD_VERSION } from '../src/index.js';
 import pkg from '../package.json';
 
 describe('package', () => {
-  it('exports record version 0.1 and package version 0.4.x', () => {
+  it('exports record version 0.1 and package version 0.5.x', () => {
     expect(RECORD_VERSION).toBe('0.1');
-    expect(pkg.version.startsWith('0.4.')).toBe(true);
+    expect(pkg.version.startsWith('0.5.')).toBe(true);
   });
   it('every export entry carries a default condition', () => {
     for (const [key, entry] of Object.entries(pkg.exports)) {

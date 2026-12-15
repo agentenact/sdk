@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.5.0 (2026-12-15)
+
+Record v0.3 and signed mandates, and ERC-8004 identity on EVM. Records v0.1
+and v0.2 are unchanged and still verify.
+
+### Records
+
+- Record v0.3 carries the buyer's mandate id and, optionally, a `config`
+  manifest hash. `serve` writes v0.3 only when the request has an
+  `AgentEnact-Mandate` header or `config` is set; otherwise v0.2/v0.1 as before.
+- A malformed mandate header gets 400 before the 402, so nothing is paid for it.
+
+### Mandates
+
+- The signed mandate document, its canonical id and the owner's EIP-712
+  signature check. One mandate may cover several agent wallets.
+- Spend rules take several rolling windows.
+- The policy signer runs in `off`, `shadow` or `enforce` mandate mode.
+- `hire()` sends the mandate id and flags a record that drops it; a v0.3
+  record is checked against the buyer's mandate, judged on the verified
+  settlement only.
+
+### EVM
+
+- `agentenact/create-evm`: ERC-8004 identity registration, with gas and fees
+  bounded on every tx before signing.
+- `serve` accepts a facilitator auth header function, and reports a settle
+  that throws as unconfirmed, not failed.
+
 ## 0.4.0 (2026-11-02)
 
 More EVM networks and pay/verify on Solana devnet. No change to the record
