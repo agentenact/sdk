@@ -114,12 +114,23 @@ describe('verifyRecord', () => {
   });
   it('fails timing when issued before settlement or after the window', async () => {
     const signed = await signRecord(UNSIGNED, fakeAdapter(), SECRET);
-    const late = await verifyRecord(signed, withSettlement({ ...SETTLEMENT, at: '2026-09-02T10:00:01Z' }));
+    const late = await verifyRecord(signed, withSettlement({ ...SETTLEMENT, at: '2026-09-02T10:00:06Z' }));
     expect(late.failure).toEqual({ check: 'timing', reason: 'issued_before_settlement' });
     expect(late.settlement).toBeDefined();
     const old = withSettlement({ ...SETTLEMENT, at: '2026-08-01T00:00:00Z' });
     expect((await verifyRecord(signed, old)).failure).toEqual({ check: 'timing', reason: 'issued_after_window' });
     expect((await verifyRecord(signed, old, { windowSeconds: 60 * 60 * 24 * 60 })).ok).toBe(true);
+  });
+  it('passes a record issued up to 5s before the settling block timestamp', async () => {
+    // Base (flashblocks) confirms a tx before its block's timestamp: a record signed at once can predate the block
+    // (53 ms on Base Sepolia, 2026-12-15). Issued at 10:00:00Z.
+    const signed = await signRecord(UNSIGNED, fakeAdapter(), SECRET);
+    expect((await verifyRecord(signed, withSettlement({ ...SETTLEMENT, at: '2026-09-02T10:00:01Z' }))).ok).toBe(true);
+    expect((await verifyRecord(signed, withSettlement({ ...SETTLEMENT, at: '2026-09-02T10:00:05Z' }))).ok).toBe(true);
+    expect((await verifyRecord(signed, withSettlement({ ...SETTLEMENT, at: '2026-09-02T10:00:05.001Z' }))).failure).toEqual({
+      check: 'timing',
+      reason: 'issued_before_settlement',
+    });
   });
   it('fails identity when unregistered or bound to another address', async () => {
     const signed = await signRecord(UNSIGNED, fakeAdapter(), SECRET);

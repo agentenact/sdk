@@ -63,6 +63,11 @@ export interface VerifyOptions {
 }
 
 const DEFAULT_WINDOW_SECONDS = 86_400;
+// A settlement's time is its block's timestamp, which can lie after the moment the tx is confirmed: Base's 200 ms
+// blocks share one whole-second `timestamp`, and a receipt can arrive before it (a record signed at once predated its
+// block by 53 ms on Base Sepolia, 2026-12-15). issuedAt is the signer's own claim, so this bound is a sanity check, not
+// a security boundary: the record still binds the settlement tx, payer, payee and amount.
+const SETTLEMENT_CLOCK_SKEW_MS = 5_000;
 
 /** Sign an unsigned record with the adapter's scheme. The secret never leaves this call. */
 export async function signRecord(
@@ -158,7 +163,7 @@ export async function verifyRecord(
   // 3. timing
   const settledAt = Date.parse(settlement.at);
   const issuedAt = Date.parse(record.issuedAt);
-  if (issuedAt < settledAt) return fail({ check: 'timing', reason: 'issued_before_settlement' }, settlement);
+  if (issuedAt < settledAt - SETTLEMENT_CLOCK_SKEW_MS) return fail({ check: 'timing', reason: 'issued_before_settlement' }, settlement);
   const window = (opts.windowSeconds ?? DEFAULT_WINDOW_SECONDS) * 1000;
   if (issuedAt - settledAt > window) return fail({ check: 'timing', reason: 'issued_after_window' }, settlement);
   checks.timing = 'pass';

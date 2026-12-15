@@ -367,7 +367,7 @@ const result = await verifyRecord(decodeRecordHeader(headerValue), createStellar
 
 Checks, in order: signature over the canonical digest · the referenced tx pays
 the agent the stated amount and asset from the stated payer · `issuedAt` is
-after settlement and within 24h (`windowSeconds`) · if `agentId` is set, the
+after settlement (up to 5 s before its block's timestamp counts) and within 24h (`windowSeconds`) · if `agentId` is set, the
 ERC-8004 identity registry binds it to the signing address.
 
 A missing settlement is `not_found`, unless the record was issued before the
