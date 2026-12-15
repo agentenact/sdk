@@ -289,3 +289,18 @@ export function createStellarTemplateAnchors(opts: Pick<StellarAdapterOptions, '
     },
   };
 }
+
+/**
+ * Check a Stellar G… principal's ed25519 signature (hex) on a mandate: `message` is the 32-byte mandate id
+ * (`mandateDigest`). Never throws.
+ */
+export async function verifyMandateEd25519(message: Uint8Array, signatureHex: string, address: string): Promise<boolean> {
+  try {
+    if (!StrKey.isValidEd25519PublicKey(address)) return false;
+    const sig = hexToBytes(signatureHex);
+    if (sig.length !== 64) return false;
+    return Keypair.fromPublicKey(address).verify(Buffer.from(message), Buffer.from(sig));
+  } catch {
+    return false;
+  }
+}

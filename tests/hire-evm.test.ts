@@ -26,6 +26,8 @@ let payerKey: Hex;
 let payer: string;
 let amount = '10000';
 let offerOverride: Record<string, unknown> = {};
+/** What the seller writes into the record's mandate field: echo the header (honest), another id, or nothing. */
+let mandateMode: 'echo' | 'other' | 'drop' = 'echo';
 let seen: Request[] = [];
 let accepted: unknown[] = [];
 let srv: ReturnType<typeof Bun.serve>;
@@ -91,9 +93,11 @@ beforeAll(() => {
       if (!ok || a.to.toLowerCase() !== seller || a.value !== amount) return new Response('{"error":"bad"}', { status: 402 });
       const input = new Uint8Array(await req.arrayBuffer());
       const body = new TextEncoder().encode(`echo:${new TextDecoder().decode(input)}`);
+      const named = req.headers.get('AgentEnact-Mandate');
+      const carried = named === null || mandateMode === 'drop' ? null : mandateMode === 'other' ? 'f'.repeat(64) : named;
       const rec = await signRecord(
         {
-          v: '0.1',
+          ...(carried ? { v: '0.3' as const, skills: [], mandate: { sha256: carried } } : { v: '0.1' as const }),
           agent: { chain: 'base', address: seller, agentId: '7' },
           input: { sha256: await sha256Hex(input) },
           output: { sha256: await sha256Hex(body), mediaType: 'text/plain', bytes: body.byteLength },
@@ -122,6 +126,7 @@ const reset = () => {
   accepted = [];
   amount = '10000';
   offerOverride = {};
+  mandateMode = 'echo';
 };
 
 describe('hire on Base Sepolia', () => {
@@ -140,6 +145,50 @@ describe('hire on Base Sepolia', () => {
     });
     expect(reserved).toEqual(r.paid);
     expect(signed()).toBe(1);
+  });
+
+  it('names the mandate on the paid request: AgentEnact-Mandate rides the probe and the request that carries the payment', async () => {
+    reset();
+    const id = 'c0'.repeat(32);
+    const r = await hire(url(), { method: 'POST', body: 'hi', headers: { 'x-trace': '1' } }, {
+      adapter, payer: { secret: payerKey, network: NETWORK }, maxAmount: '0.05', fetch: watching, mandateId: id,
+    });
+    expect(r.paid).not.toBeNull();
+    expect(r.record).toMatchObject({ v: '0.3', mandate: { sha256: id } });
+    expect(r.problems).toEqual([]);
+    expect(r.consistent).toBe(true);
+    const paidRequest = seen.find((q) => q.headers.has('PAYMENT-SIGNATURE'))!;
+    expect(paidRequest.headers.get('AgentEnact-Mandate')).toBe(id);
+    expect(paidRequest.headers.get('x-trace')).toBe('1');
+    expect(seen.every((q) => q.headers.get('AgentEnact-Mandate') === id)).toBe(true);
+  });
+
+  it.each([
+    ['drops the mandate (v0.1 record)', 'drop', 'record does not carry the mandate sent'],
+    ['writes another mandate id', 'other', 'record carries another mandate'],
+  ] as const)('flags a seller that %s, after payment, without throwing', async (_n, m, problem) => {
+    reset();
+    mandateMode = m;
+    const r = await pay({ mandateId: 'c0'.repeat(32) });
+    if (!('consistent' in r)) throw r;
+    expect(r.paid).not.toBeNull();
+    expect(r.settlement?.transaction).toBe(TX);
+    expect(r.verification?.ok).toBe(true);
+    expect(r.consistent).toBe(false);
+    expect(r.problems).toEqual([problem]);
+  });
+
+  it.each([
+    ['uppercase hex', 'C0'.repeat(32)],
+    ['too short', 'c0'.repeat(31)],
+    ['0x-prefixed', `0x${'c0'.repeat(32)}`],
+    ['a header injection', `${'c0'.repeat(32)}\r\nx-evil: 1`],
+  ])('refuses a malformed mandate id (%s) before anything is signed or sent', async (_n, mandateId) => {
+    reset();
+    const e = await pay({ mandateId });
+    expect((e as Error).message).toMatch(/mandateId/);
+    expect(seen).toHaveLength(0);
+    expect(signed()).toBe(0);
   });
 
   it('pins the asset and the seller case-insensitively', async () => {

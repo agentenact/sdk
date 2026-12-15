@@ -7,6 +7,8 @@ import {
   type EnactmentRecord,
   type UnsignedEnactmentRecord,
 } from './record.js';
+import { isEvmChain, mandateId, parseMandate, verifyMandateSignature, type Mandate, type MandateVerifiers } from './mandate.js';
+import { networkFor, parseUnits } from './networks.js';
 
 export type VerifyCheck = 'signature' | 'settlement' | 'timing' | 'identity';
 
@@ -17,16 +19,47 @@ export type VerifyFailure =
   | { check: 'identity'; reason: 'unregistered' | 'address_not_bound' }
   | { check: 'record'; reason: EnactmentErrorCode; message: string };
 
+export type MandateCheckReason =
+  | 'bad_mandate' | 'id_mismatch' | 'bad_signature' | 'unsupported_signer' | 'payer_mismatch' | 'no_rule'
+  | 'bad_amount' | 'over_per_tx' | 'pay_to_not_allowed' | 'outside_validity';
+
+/**
+ * The fifth check, for a v0.3 record only: does the buyer's mandate the record names allow this payment? It runs only
+ * after the four record checks pass, and judges the VERIFIED settlement: its payer, payee, amount, asset and chain time
+ * (notBefore ≤ settlement time < expiresAt), never the seller-written issuedAt.
+ * `not_supplied` when the caller gave no mandate (or its resolver found none). Revocation and window totals need
+ * chain reads and the buyer's ledger; this version reports them `not_checked`. It never changes `ok`, which stays the
+ * verdict of the four record checks.
+ */
+export interface MandateVerdict {
+  /** `skipped` when one of the four record checks failed: a mandate is never judged against unverified data. */
+  status: 'ok' | 'failed' | 'not_supplied' | 'skipped';
+  reason?: MandateCheckReason;
+  /** The id the record carries. */
+  mandateId: string;
+  revocation: 'not_checked';
+  windows: 'not_checked';
+}
+
 export interface VerifyResult {
   ok: boolean;
   checks: Record<VerifyCheck, 'pass' | 'fail' | 'skipped'>;
   failure?: VerifyFailure;
   settlement?: Settlement;
+  /** Present for v0.3 records only. */
+  mandate?: MandateVerdict;
 }
 
 export interface VerifyOptions {
   /** Max seconds between settlement close and issuedAt. Default 86400 (24h). */
   windowSeconds?: number;
+  /**
+   * The buyer's mandate for a v0.3 record, or a resolver from the record's mandate id to it (null when unknown).
+   * Mandates are private by default: the buyer hands one over when a check or a dispute needs it.
+   */
+  mandate?: Mandate | ((id: string) => Promise<unknown | null>);
+  /** Chain code for the mandate's owner signature: `mandateVerifiers` from `agentenact/signer`. Without it the check fails as `unsupported_signer`. */
+  mandateVerifiers?: MandateVerifiers;
 }
 
 const DEFAULT_WINDOW_SECONDS = 86_400;
@@ -73,9 +106,18 @@ export async function verifyRecord(
     timing: 'skipped',
     identity: 'skipped',
   };
+  let mandate: MandateVerdict | undefined;
+  const skippedMandate = (r: EnactmentRecord): MandateVerdict | undefined =>
+    r.v === '0.3' && r.mandate
+      ? { status: 'skipped', mandateId: r.mandate.sha256, revocation: 'not_checked', windows: 'not_checked' }
+      : undefined;
   const fail = (failure: VerifyFailure, settlement?: Settlement): VerifyResult => {
     if (failure.check !== 'record') checks[failure.check] = 'fail';
-    return settlement ? { ok: false, checks, failure, settlement } : { ok: false, checks, failure };
+    return {
+      ok: false, checks, failure,
+      ...(settlement ? { settlement } : {}),
+      ...(mandate ? { mandate } : {}),
+    };
   };
 
   let record: EnactmentRecord;
@@ -85,6 +127,8 @@ export async function verifyRecord(
     const e = err as { code?: EnactmentErrorCode; message?: string };
     return fail({ check: 'record', reason: e.code ?? 'malformed', message: e.message ?? 'invalid record' });
   }
+  // Until the four checks pass, the mandate verdict is `skipped`.
+  mandate = skippedMandate(record);
 
   // 1. signature
   if (record.agent.chain !== adapter.chain) return fail({ check: 'signature', reason: 'chain_mismatch' });
@@ -128,7 +172,60 @@ export async function verifyRecord(
     checks.identity = 'pass';
   }
 
-  return { ok: true, checks, settlement };
+  if (record.v === '0.3' && record.mandate) mandate = await checkMandate(record.mandate.sha256, settlement, opts);
+  return mandate ? { ok: true, checks, settlement, mandate } : { ok: true, checks, settlement };
+}
+
+/** Decimal whole units → base units, tolerating trailing zeros past the asset's precision ("0.0100000" for 6 decimals). */
+function baseUnits(amount: string, decimals: number): bigint {
+  const trimmed = amount.includes('.') ? amount.replace(/0+$/, '').replace(/\.$/, '') : amount;
+  return parseUnits(trimmed, decimals);
+}
+
+/** `s` is the settlement read from the chain and matched to the record: its payee is the record's signer. */
+async function checkMandate(id: string, s: Settlement, opts: VerifyOptions): Promise<MandateVerdict> {
+  const verdict = (status: MandateVerdict['status'], reason?: MandateCheckReason): MandateVerdict => ({
+    status, ...(reason ? { reason } : {}), mandateId: id, revocation: 'not_checked', windows: 'not_checked',
+  });
+  let supplied: unknown;
+  try {
+    supplied = typeof opts.mandate === 'function' ? await opts.mandate(id) : opts.mandate;
+  } catch {
+    supplied = null;
+  }
+  if (supplied === undefined || supplied === null) return verdict('not_supplied');
+  try {
+    let m: Mandate;
+    try {
+      m = parseMandate(supplied);
+    } catch {
+      return verdict('failed', 'bad_mandate');
+    }
+    if ((await mandateId(m)) !== id) return verdict('failed', 'id_mismatch');
+    const sig = await verifyMandateSignature(m, opts.mandateVerifiers ?? {});
+    if (!sig.ok) return verdict('failed', sig.reason);
+
+    const evm = isEvmChain(s.chain);
+    const same = (a: string, b: string) => (evm ? a.toLowerCase() === b.toLowerCase() : a === b);
+    if (!m.agents.some((x) => x.chain === s.chain && same(x.address, s.payer))) return verdict('failed', 'payer_mismatch');
+    const rule = m.rules.find((r) => networkFor(r.network).chain === s.chain && same(r.asset, s.asset));
+    if (!rule) return verdict('failed', 'no_rule');
+    const decimals = Object.values(networkFor(rule.network).assets).find((a) => a.asset === rule.asset)!.decimals;
+    let amount: bigint;
+    try {
+      amount = baseUnits(s.amount, decimals);
+    } catch {
+      return verdict('failed', 'bad_amount');
+    }
+    if (amount <= 0n) return verdict('failed', 'bad_amount');
+    if (amount > parseUnits(rule.perTx, decimals)) return verdict('failed', 'over_per_tx');
+    if (rule.payTo && !rule.payTo.some((p) => same(p, s.payee))) return verdict('failed', 'pay_to_not_allowed');
+    const at = Date.parse(s.at);
+    if (at < Date.parse(m.notBefore) || at >= Date.parse(m.expiresAt)) return verdict('failed', 'outside_validity');
+    return verdict('ok');
+  } catch {
+    return verdict('failed', 'bad_mandate');
+  }
 }
 
 /**

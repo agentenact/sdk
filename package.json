@@ -89,6 +89,11 @@
       "import": "./dist/mcp.js",
       "default": "./dist/mcp.js"
     },
+    "./mandate": {
+      "types": "./dist/mandate.d.ts",
+      "import": "./dist/mandate.js",
+      "default": "./dist/mandate.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [

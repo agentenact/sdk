@@ -18,6 +18,9 @@
  * The buyer's Stellar auth entry is valid for the advertised maxTimeoutSeconds (x402
  * default 300 s; measured on testnet 2026-10-04: settle works at 280 s, fails at 300 s).
  * With `delegation`, a looping or too-deep delegation chain is refused before the 402 (nothing to pay).
+ * A buyer's `AgentEnact-Mandate: <64 hex>` is copied into the record, which is then v0.3 (skills default to []);
+ * a malformed one gets 400 before the 402, so nothing is ever paid for it. With `config`, every record is v0.3 and
+ * carries that manifest hash. Without either, v0.2/v0.1 as before.
  * The handler is bounded by `handlerTimeoutMs` (default 45s, a wide margin inside that
  * window) and a slow handler yields 504 BEFORE settle.
  *
@@ -33,6 +36,7 @@ import {
 } from './record.js';
 import { signRecord } from './verify.js';
 import { DELEGATION_HEADER, checkIncomingDelegation } from './delegation.js';
+import { MANDATE_HEADER, MANDATE_ID_RE } from './mandate.js';
 import { formatUnits, networkFor, recordAsset, type Caip2 } from './networks.js';
 
 export interface X402Server {
@@ -131,6 +135,11 @@ export interface EnactServerOptions {
    * hurts its sender; the payer's money caps are what bound spend.
    */
   delegation?: { maxDepth: number };
+  /**
+   * sha256 (64 lowercase hex) of this service's `agentenact.config/1` manifest. When set, every record is v0.3 and
+   * carries it as `config`. Checked at construction, so nothing about it can fail after settlement.
+   */
+  config?: string;
 }
 
 const DEFAULT_HANDLER_TIMEOUT_MS = 45_000;
@@ -222,6 +231,10 @@ export async function createEnactServer(opts: EnactServerOptions): Promise<(req:
     throw new Error(`agentenact: adapter chain ${opts.adapter.chain} does not match network ${opts.network} (${net.chain})`);
   }
   facilitatorAuth(opts.facilitator); // an ambiguous facilitator config fails here, seam or not
+  if (opts.config !== undefined && (typeof opts.config !== 'string' || !/^[0-9a-f]{64}$/.test(opts.config))) {
+    throw new Error('agentenact: config must be 64 lowercase hex chars');
+  }
+  const config = opts.config;
   const x402 = opts.x402 ?? (await createX402Server(opts));
   const now = opts.now ?? (() => new Date());
   const handlerTimeoutMs = opts.handlerTimeoutMs ?? DEFAULT_HANDLER_TIMEOUT_MS;
@@ -241,6 +254,9 @@ export async function createEnactServer(opts: EnactServerOptions): Promise<(req:
       const d = checkIncomingDelegation(req.headers.get(DELEGATION_HEADER), { self: opts.agent.address, maxDepth: opts.delegation.maxDepth });
       if (!d.ok) return json(d.reason === 'bad_delegation' ? 400 : 508, { error: d.reason });
     }
+    // Read before anything is verified or paid: a malformed mandate id never reaches settlement.
+    const mandate = req.headers.get(MANDATE_HEADER);
+    if (mandate !== null && !MANDATE_ID_RE.test(mandate)) return json(400, { error: 'bad_mandate' });
     const sig = req.headers.get('PAYMENT-SIGNATURE');
     if (!sig) {
       const pr = await x402.paymentRequired();
@@ -283,11 +299,13 @@ export async function createEnactServer(opts: EnactServerOptions): Promise<(req:
     // Money has moved. From here on, every response carries PAYMENT-RESPONSE.
     try {
       const unsigned: UnsignedEnactmentRecord = {
-        v: skills ? '0.2' : '0.1',
+        v: mandate !== null || config ? '0.3' : skills ? '0.2' : '0.1',
         agent: { chain: net.chain, address: opts.agent.address, ...(opts.agent.agentId ? { agentId: opts.agent.agentId } : {}) },
         input: { sha256: inputHash, ...(inputMedia ? { mediaType: inputMedia } : {}) },
         output: { sha256: outputHash, mediaType: out.mediaType, bytes: out.body.byteLength },
-        ...(skills ? { skills } : {}),
+        ...(skills || mandate !== null || config ? { skills: skills ?? [] } : {}),
+        ...(mandate !== null ? { mandate: { sha256: mandate } } : {}),
+        ...(config ? { config: { sha256: config } } : {}),
         settlement: { chain: net.chain, ref: s.transaction, payer: evm ? (v.payer || s.payer).toLowerCase() : v.payer || s.payer, amount: s.amount, asset: v.asset },
         issuedAt: now().toISOString(),
         nonce: randomNonce(),

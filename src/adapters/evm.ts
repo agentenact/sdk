@@ -7,11 +7,12 @@
  *  - Identity: ERC-8004 IdentityRegistry ownerOf + getAgentWallet, lowercase.
  * Only this file imports viem (optional peer).
  */
-import { createPublicClient, decodeAbiParameters, http, keccak256, toHex, verifyMessage, type Hex } from 'viem';
+import { createPublicClient, decodeAbiParameters, http, keccak256, toHex, verifyMessage, verifyTypedData, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import type { ChainAdapter, IdentityBinding, Settlement } from '../adapter.js';
 import { bytesToHex } from '../record.js';
 import { formatUnits, networkFor, recordAsset, type EvmCaip2 } from '../networks.js';
+import type { MandateTypedData } from '../mandate.js';
 
 export interface EvmReadClient {
   getTransactionReceipt(args: { hash: Hex }): Promise<{
@@ -107,4 +108,16 @@ export function createEvmAdapter(opts: EvmAdapterOptions): ChainAdapter {
       }
     },
   };
+}
+
+/**
+ * Check an EVM principal's EIP-712 signature on a mandate (`mandateTypedData`): true when it recovers to `address`.
+ * EOA only: an ERC-1271 smart wallet needs an on-chain call and is not checked here. Never throws.
+ */
+export async function verifyMandateTypedData(typedData: MandateTypedData, signature: string, address: string): Promise<boolean> {
+  try {
+    return await verifyTypedData({ ...typedData, address: address as Hex, signature: signature as Hex });
+  } catch {
+    return false;
+  }
 }

@@ -1,6 +1,7 @@
 /**
  * Writes the conformance vectors in tests/vectors/: records with the verdict
- * each one must get, and a MANIFEST.sha256 over every file the test reads.
+ * each one must get, and a MANIFEST.sha256 over every file the test reads
+ * (including the hand-written mandate vectors in mandate/, which it never writes).
  *
  *   bun run scripts/gen-vectors.ts
  *
@@ -188,7 +189,8 @@ async function main(): Promise<void> {
 
   await writeFile(join(DIR, 'vectors.json'), JSON.stringify(vectors, null, 2) + '\n');
 
-  const files = ['vectors.json', ...(await Array.fromAsync(new Bun.Glob('fixtures/**/*.json').scan({ cwd: DIR })))].sort();
+  // mandate/ holds hand-written mandate vectors (see its README); they are pinned here, never generated.
+  const files = ['vectors.json', ...(await Array.fromAsync(new Bun.Glob('{fixtures,mandate}/**/*.json').scan({ cwd: DIR })))].sort();
   const lines = await Promise.all(files.map(async (f) => `${await sha256Hex(await readFile(join(DIR, f)))}  ${f}`));
   await writeFile(join(DIR, 'MANIFEST.sha256'), lines.join('\n') + '\n');
 }

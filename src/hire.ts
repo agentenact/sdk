@@ -10,6 +10,7 @@ import type { ChainAdapter } from './adapter.js';
 import { ENACTMENT_HEADER, decodeRecordHeader, sha256Hex, type EnactmentRecord } from './record.js';
 import { verifyRecord, type VerifyResult } from './verify.js';
 import { networkFor, type Caip2 } from './networks.js';
+import { MANDATE_HEADER, MANDATE_ID_RE } from './mandate.js';
 import { createPaymentGuard, paymentRefusal, type PaymentGuard, type PaymentOffer } from './payment-guard.js';
 import type { EvmPaySigner, SolanaPaySigner, StellarPaySigner } from './wallet.js';
 
@@ -44,6 +45,12 @@ export interface HireOptions {
   onPay?: (offer: PaymentOffer) => Promise<void>;
   fetch?: typeof fetch;
   windowSeconds?: number;
+  /**
+   * The id (64 lowercase hex, `mandateId` from `agentenact/mandate`) of the owner's mandate this payment is made
+   * under. Sent as `AgentEnact-Mandate` on the request, so on the paid retry too. A malformed id is refused before
+   * anything is signed or sent. The returned record must be v0.3 carrying the same id, or `consistent` is false.
+   */
+  mandateId?: string;
 }
 
 export interface HireResult {
@@ -189,6 +196,15 @@ export async function hire(
   opts: HireOptions,
 ): Promise<HireResult> {
   const base = opts.fetch ?? globalThis.fetch;
+  // Before anything is imported, signed or sent.
+  if (opts.mandateId !== undefined && (typeof opts.mandateId !== 'string' || !MANDATE_ID_RE.test(opts.mandateId))) {
+    throw new Error('agentenact: mandateId must be 64 lowercase hex chars');
+  }
+  if (opts.mandateId !== undefined) {
+    const headers = new Headers(init.headers);
+    headers.set(MANDATE_HEADER, opts.mandateId);
+    init = { ...init, headers };
+  }
   const paying = opts.payer ? await payingFetch(base, { ...opts, payer: opts.payer }) : null;
   const f = paying ? paying.fetch : base;
   const sent = typeof init.body === 'string' ? new TextEncoder().encode(init.body) : (init.body ?? new Uint8Array());
@@ -217,6 +233,11 @@ export async function hire(
   if (record.output.sha256 !== (await sha256Hex(output))) problems.push('output hash mismatch');
   if (!settlement) problems.push('no PAYMENT-RESPONSE header');
   else if (record.settlement.ref !== settlement.transaction) problems.push('settlement ref mismatch');
+  // We named a mandate: the seller's record must carry exactly that id (v0.3). Reported, never thrown: money may have moved.
+  if (opts.mandateId !== undefined) {
+    if (record.v !== '0.3' || !record.mandate) problems.push('record does not carry the mandate sent');
+    else if (record.mandate.sha256 !== opts.mandateId) problems.push('record carries another mandate');
+  }
 
   const verification = await verifyRecord(record, opts.adapter, opts.windowSeconds ? { windowSeconds: opts.windowSeconds } : {});
   if (!verification.ok && verification.failure) {

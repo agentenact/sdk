@@ -1,5 +1,5 @@
 /**
- * Enactment Record — the chain-agnostic core. v0.1, and v0.2 = v0.1 + `skills`.
+ * Enactment Record — the chain-agnostic core. v0.1, v0.2 = v0.1 + `skills`, v0.3 = v0.2 + `mandate` and/or `config`.
  *
  * A record binds an agent identity to sha256(input), sha256(output) and the
  * settlement that paid for the work. Chains are FIELDS; signing is delegated
@@ -14,11 +14,19 @@
  * agent says it used for this output, sorted by id. It is the agent's signed
  * statement, so it gives non-repudiation, not proof the skills ran. v0.2 always
  * carries the field (an empty list means "none used"); v0.1 bytes are unchanged.
+ *
+ * v0.3 adds two optional fields after `skills`, in this order, and carries at least one of them:
+ * `mandate: { sha256 }` is the id (sha256 of the canonical bytes, see mandate.ts) of
+ * the buyer's mandate the buyer named with `AgentEnact-Mandate` on the paid request. The seller copies it; it cannot
+ * forge one, because the mandate is signed by the buyer's owner and names the payer. Only the hash travels: the
+ * mandate itself (the buyer's caps) stays private until the buyer hands it to a verifier. `config: { sha256 }` is the
+ * sha256 of the paid service's `agentenact.config/1` manifest, set by the seller (validated as 64 lowercase hex only).
+ * A record with neither stays v0.2 or v0.1. v0.1 and v0.2 bytes are unchanged.
  */
 
 /** The version issued when a record carries no skills. */
 export const RECORD_VERSION = '0.1' as const;
-export const RECORD_VERSIONS = ['0.1', '0.2'] as const;
+export const RECORD_VERSIONS = ['0.1', '0.2', '0.3'] as const;
 export type RecordVersion = (typeof RECORD_VERSIONS)[number];
 
 /** At most this many skills per record, so the header stays well under common 8 KB limits. */
@@ -42,8 +50,12 @@ export interface UnsignedEnactmentRecord {
   agent: { chain: Chain; address: string; agentId?: string };
   input: { sha256: string; mediaType?: string };
   output: { sha256: string; mediaType?: string; bytes?: number };
-  /** v0.2 only, and required there. */
+  /** v0.2 and v0.3, and required there. */
   skills?: RecordSkill[];
+  /** v0.3 only: the id of the buyer's mandate (64 lowercase hex). */
+  mandate?: { sha256: string };
+  /** v0.3 only: sha256 of the paid service's `agentenact.config/1` manifest (64 lowercase hex). */
+  config?: { sha256: string };
   settlement: { chain: Chain; ref: string; payer: string; amount: string; asset: string };
   /** RFC 3339 UTC, `Z` suffix. */
   issuedAt: string;
@@ -63,7 +75,9 @@ export type EnactmentErrorCode =
   | 'bad_timestamp'
   | 'bad_chain'
   | 'bad_sig_alg'
-  | 'bad_skills';
+  | 'bad_skills'
+  | 'bad_mandate'
+  | 'bad_config';
 
 export type EnactmentError = Error & { code: EnactmentErrorCode };
 
@@ -226,10 +240,24 @@ export function parseUnsignedRecord(input: unknown): UnsignedEnactmentRecord {
     throw createEnactmentError('bad_nonce', 'nonce must be 32 lowercase hex chars');
   }
 
-  // v0.1 ignores a `skills` key like any other unknown key: it is not signed there.
-  if (v === '0.2') {
-    if (input.skills === undefined) throw createEnactmentError('bad_skills', 'a v0.2 record must carry skills');
-    return { v, agent, input: inp, output: out, skills: parseRecordSkills(input.skills), settlement, issuedAt, nonce };
+  // v0.1 ignores a `skills` key, and v0.1/v0.2 `mandate` and `config` keys, like any other unknown key: they are not signed there.
+  if (v === '0.2' || v === '0.3') {
+    if (input.skills === undefined) throw createEnactmentError('bad_skills', `a v${v} record must carry skills`);
+    const skills = parseRecordSkills(input.skills);
+    if (v === '0.2') return { v, agent, input: inp, output: out, skills, settlement, issuedAt, nonce };
+    const hashRef = (x: unknown, code: 'bad_mandate' | 'bad_config', key: string): { sha256: string } | undefined => {
+      if (x === undefined) return undefined;
+      if (!isRecord(x) || Object.keys(x).length !== 1 || typeof x.sha256 !== 'string' || !HASH_RE.test(x.sha256)) {
+        throw createEnactmentError(code, `${key} must be { sha256: 64 lowercase hex }`);
+      }
+      return { sha256: x.sha256 };
+    };
+    const mandate = hashRef(input.mandate, 'bad_mandate', 'mandate');
+    const config = hashRef(input.config, 'bad_config', 'config');
+    if (!mandate && !config) throw createEnactmentError('malformed', 'a v0.3 record must carry mandate, config or both');
+    return {
+      v, agent, input: inp, output: out, skills, ...(mandate ? { mandate } : {}), ...(config ? { config } : {}), settlement, issuedAt, nonce,
+    };
   }
   return { v, agent, input: inp, output: out, settlement, issuedAt, nonce };
 }
@@ -261,6 +289,8 @@ export function canonicalBytes(record: UnsignedEnactmentRecord | EnactmentRecord
     input: { sha256: r.input.sha256, mediaType: r.input.mediaType },
     output: { sha256: r.output.sha256, mediaType: r.output.mediaType, bytes: r.output.bytes },
     skills: r.skills?.map((x) => ({ id: x.id, sha256: x.sha256 })),
+    mandate: r.mandate ? { sha256: r.mandate.sha256 } : undefined,
+    config: r.config ? { sha256: r.config.sha256 } : undefined,
     settlement: {
       chain: r.settlement.chain,
       ref: r.settlement.ref,
