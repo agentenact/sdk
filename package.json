@@ -1,6 +1,6 @@
 {
   "name": "agentenact",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Provable agent outputs: signed, payment-bound Enactment Records, chain-agnostic. The execution layer agents are created with and run on.",
   "license": "MIT",
   "author": "Kerem Noras <kerem@noras.tech>",

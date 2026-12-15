@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.1 (2026-12-15)
+
+### Verify
+
+- A record issued up to 5 s before its settlement's block timestamp now passes
+  the timing check. Base's 200 ms blocks share one whole-second timestamp, and
+  a receipt can arrive before it, so a record signed at once could predate its
+  block (53 ms on Base Sepolia) and fail with `issued_before_settlement`.
+  Earlier than 5 s still fails.
+
 ## 0.5.0 (2026-12-15)
 
 Record v0.3 and signed mandates, and ERC-8004 identity on EVM. Records v0.1
